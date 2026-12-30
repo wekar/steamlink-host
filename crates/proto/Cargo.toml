@@ -1,0 +1,11 @@
+[package]
+name = "steamlink-proto"
+description = "Wire messages for talking to a Steam Link box"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prost = "0.14.6"
+

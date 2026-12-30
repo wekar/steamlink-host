@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/proto", "crates/net", "crates/app", "crates/encode", "crates/input"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wekar/steamlink-host"
+
+[workspace.dependencies]
+steamlink-proto = { path = "crates/proto" }
+steamlink-net = { path = "crates/net" }
+steamlink-encode = { path = "crates/encode" }
+steamlink-input = { path = "crates/input" }

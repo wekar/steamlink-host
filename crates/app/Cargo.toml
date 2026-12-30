@@ -1,0 +1,37 @@
+[package]
+name = "steamlink-host"
+description = "PC host for Steam Link devices (not affiliated with Valve)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+if-addrs = "0.16.0"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+steamlink-encode.workspace = true
+steamlink-input.workspace = true
+steamlink-net.workspace = true
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "signal", "net", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+tray-icon = { version = "0.21", default-features = false, optional = true }
+
+[features]
+default = ["tray"]
+# Tray icon (Linux: needs libgtk-3-dev to build, libayatana-appindicator3-1 to run).
+tray = ["dep:tray-icon", "dep:gtk"]
+
+[target."cfg(target_os = \"linux\")".dependencies]
+gtk = { version = "0.18", optional = true }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_System_Shutdown", "Win32_System_Power", "Win32_Foundation", "Win32_Media", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Win32_System_Threading", "Win32_UI_HiDpi"] }

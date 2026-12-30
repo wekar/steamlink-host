@@ -1,0 +1,18 @@
+[package]
+name = "steamlink-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prost = "0.14.6"
+steamlink-proto.workspace = true
+tracing = "0.1.45"
+
+[target.'cfg(windows)'.dependencies]
+vigem-client = "0.1.4"
+windows-sys = { version = "0.101.0", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.192"

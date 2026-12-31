@@ -43,6 +43,7 @@ fn run(status: SharedStatus, port: u16, quit: Arc<Notify>) -> Result<(), Box<dyn
     let mut last_poll = Instant::now() - Duration::from_secs(10);
     let mut opened_setup = false;
     let mut pairing_shown: Option<String> = None;
+    let mut auto_opened: Option<Instant> = None;
     loop {
         pump();
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
@@ -79,7 +80,9 @@ fn run(status: SharedStatus, port: u16, quit: Arc<Notify>) -> Result<(), Box<dyn
             }
             // A box (PIN) or a phone (approval) wants to pair.
             let asking = s.pairing_request.clone().or(s.phone_request.clone());
-            if asking.is_some() && asking != pairing_shown {
+            // Not more often than every 30 s: anyone on the network can ask.
+            if asking.is_some() && asking != pairing_shown && auto_opened.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+                auto_opened = Some(Instant::now());
                 open_panel(&url);
             }
             pairing_shown = asking;
@@ -140,7 +143,14 @@ pub fn open_panel(url: &str) {
                 .or_else(|| reg(&format!(r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{e}"), None))
         });
         if let Some(p) = path.filter(|p| std::path::Path::new(p.trim_matches('"')).exists()) {
-            if Command::new(p.trim_matches('"')).arg(&app).spawn().is_ok() {
+            let browser = p.trim_matches('"');
+            // Not with our own administrator rights, if we have them.
+            let started = if crate::admin::is_admin() {
+                crate::admin::start_as_user(&format!("{} {app}", crate::admin::quote(browser))).is_ok()
+            } else {
+                Command::new(browser).arg(&app).spawn().is_ok()
+            };
+            if started {
                 return;
             }
         }

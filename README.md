@@ -4,7 +4,8 @@ A PC host for **Steam Link devices** running the stock firmware, written in Rust
 It replaces the Steam client as the host, and replaces Sunshine/Moonlight on the box.
 
 > **Status:** working on the real box (pairing, 1080p60 H.264 video, audio, mouse/keyboard,
-> web control panel and phone remote). Still in development (beta): planned work is in [TODO.md](TODO.md).
+> web control panel and phone remote). Still in development (beta): picture and sound can hitch
+> more than with Steam's own host; that and other planned work is in [TODO.md](TODO.md).
 
 ## Encoding
 
@@ -14,6 +15,10 @@ lost data (no encoder restart), live bitrate changes, NVENC CBR with a one-frame
 4 slices per picture. The FFmpeg 9.1 shared build is loaded at run time: from next to the
 executable, `--ffmpeg-dir`, or `third_party/ffmpeg-<os>` (see `tools/fetch-ffmpeg.*`).
 Without it, the host falls back to an `ffmpeg` child process (`--backend cli`).
+
+Changing the encoder or the picture size while streaming does not interrupt the picture: the
+new encoder opens next to the running one and takes over between two frames. Another monitor or
+window needs a new capture, which can cost a short hitch.
 
 Encoders: `nvenc` (NVIDIA), `vaapi` (Intel/AMD on Linux), `amf`, `qsv`, `x264` (CPU).
 
@@ -58,7 +63,8 @@ bash tools/package-linux.sh                     # dist/steamlink-host-<ver>-linu
 
 ## Control panel
 
-`http://localhost:27039` on the PC, or `http://<pc>:27039` from a phone with `--web-lan`:
+`http://localhost:27039` on the PC, or `https://<pc>:27039` from a phone after switching on
+*Phones on the network* on the panel (works at once; or start with `--web-lan`):
 the same page in both places, with live stream figures. On it you choose the monitor, the
 encoder (NVIDIA / AMD / Intel / CPU), the highest quality, where the sound plays, and an
 installed application that starts each time the box begins streaming. The choices are kept
@@ -67,6 +73,27 @@ in `settings.json` next to the pairing state; command line flags win over them.
 The first visit asks for the computer's name (shown in the Steam Link's list). Renaming it
 later makes the host a new computer for the boxes: the old pairings are removed and the
 Steam Link has to be paired again (the panel warns before doing it).
+
+## Wi-Fi or cable
+
+The Steam Link does not tell how it is connected, so choose it on the panel under *Picture*
+(or `--link wifi|cable`). It sets how fast packets are sent and which qualities are offered:
+
+| | bitrate | sending speed | |
+|---|---|---|---|
+| **Wi-Fi** (default) | 7.5-10 Mbit/s | 80 Mbit/s | |
+| **Cable** | up to 60 Mbit/s (30 by default) | 90 Mbit/s | the box has a 100 Mbit/s port; the rest is left for error correction and peaks |
+
+Like Steam, a picture leaves in one go (up to 64 kB; only the rest of a larger one is spread out
+at the sending speed), with 10 % repair packets, 20 % for 20 s after a lost picture. When the
+stream hitches, the log has a "last minute" line with the losses and the longest gaps.
+
+## Windows that run as administrator
+
+Windows ignores simulated input while a program running as administrator is in front (the phone
+remote says so). *Computer → Control windows that run as administrator* restarts the host with
+those rights; everything that can reach the host's controls then has them too, so leave it off if
+you do not need it.
 
 ## Tray icon
 
@@ -84,7 +111,10 @@ with `cargo build --release --no-default-features`.
 On the panel (PC or phone) under *What to stream*:
 
 - **Screens / Windows** with preview pictures (Windows). Pick a monitor, or a single
-  window: only that window goes to the TV, wherever it is and even when it is covered.
+  window: only that window goes to the TV, wherever it is, even when others cover it
+  (Windows; on X11 it must stay visible). While it is minimized the picture stands still.
+  The mouse and keyboard act on what is in front on the PC. Browsers may
+  stop drawing a page while their window is completely covered.
   Linux X11 lists the windows (no previews); on Wayland the PC shows the portal's
   window dialog.
 - **Picture size:** own size, 720p or 1080p. A smaller monitor or window is scaled up
@@ -95,8 +125,10 @@ On the panel (PC or phone) under *What to stream*:
 - **Mouse pointer:** *Keep inside* (Windows) holds the pointer inside the streamed window or
   monitor while a box streams, so it never leaves the TV picture.
 
-On Windows a whole monitor at its own size uses Desktop Duplication; windows, scaling and
-cropping use Windows.Graphics.Capture (scaled on the GPU, no virtual display driver).
+On Windows a monitor is captured with Desktop Duplication; a window is drawn by Windows into a
+bitmap (no border around it, no virtual display driver). A program that stays black that way (some
+games) is captured with Windows.Graphics.Capture, which on Windows 10 shows a yellow border around
+the window on the PC's screen.
 These need the in-process encoder (FFmpeg libraries).
 
 ## Game controllers
@@ -121,12 +153,13 @@ The panel can move the mouse, type and shut the PC down, so it is locked:
 - **A phone pairs once.** Open the panel's address on the phone and tap *Ask the PC*. The PC's
   panel (it opens by itself from the tray) shows the phone's name and a 4-digit code that the
   phone shows too; check they match and click *Allow*. The phone gets a random 256-bit key
-  in a cookie (HttpOnly, SameSite=Strict); the PC keeps only its SHA-256
+  in a cookie (HttpOnly, SameSite=Lax); the PC keeps only its SHA-256
   (`panel-access.json`). Remove a phone under *Phones* and it must pair again.
 - Unpaired devices only get the pairing page. Requests from other web sites are refused
   (Origin check, also for the remote's WebSocket), and the PC is trusted only under its
   `localhost` name (no DNS-rebinding tricks).
 - The panel listens on the network only with `--web-lan` or *Phones on the network: On*.
+  Switching it off also ends the open connections of phones.
 - **HTTPS:** on the network the panel runs on HTTPS with the PC's own certificate authority
   (made once, `panel-ca.json`; the server certificate is renewed at every start for the
   current addresses). Over plain HTTP other devices only get a setup page: download the
@@ -141,6 +174,10 @@ The panel can move the mouse, type and shut the PC down, so it is locked:
 `http://<pc's 100.x address>:27039`), or WireGuard on the router. Only devices in your own
 VPN can reach the panel, and a phone still has to be paired. Over Tailscale,
 `tailscale serve` can add HTTPS in front of the panel.
+
+The certificate authority made by version 0.2 or later is limited to home network addresses and
+this PC's own names. One made by 0.1 has no such limit and is kept; to replace it, delete
+`panel-ca.json`, restart the host and install the new certificate on the phones.
 
 ## Phone remote
 

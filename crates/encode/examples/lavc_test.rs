@@ -37,7 +37,7 @@ fn main() {
             println!("-- bitrate 5000 at {:?}", t0.elapsed());
         }
         match rx.try_recv() {
-            Ok(MediaFrame::Video { data, keyframe }) => {
+            Ok(MediaFrame::Video { data, keyframe, .. }) => {
                 per_sec.0 += 1;
                 per_sec.1 += data.len() as u64;
                 if keyframe {

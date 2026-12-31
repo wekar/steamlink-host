@@ -3,6 +3,10 @@
 //! * The CA is made once (ECDSA P-256, 10 years) and kept in `panel-ca.json`
 //!   next to `state.json` (its key never leaves the PC). The phone installs
 //!   the CA certificate once (`/ca.crt`) and from then on trusts the panel.
+//! * The CA is only good for home network addresses and this PC's own names
+//!   (name constraints), so its key could not be used to imitate web sites. A
+//!   CA made before 0.2 has no such limit and is kept, because phones trust it;
+//!   delete `panel-ca.json` to get a new one (phones install it again).
 //! * The server certificate is made fresh at every start for this PC's
 //!   current addresses (all IPv4 addresses, 127.0.0.1, localhost, the
 //!   computer name), 800 days, serverAuth: what iOS asks of certificates
@@ -16,8 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, CidrSubnet, DistinguishedName, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, NameConstraints, SanType,
 };
 use serde::{Deserialize, Serialize};
 use tokio_rustls::TlsAcceptor;
@@ -28,6 +32,9 @@ struct CaFile {
     /// Common name of the CA (the issuer name of every server certificate).
     cn: String,
     cert_pem: String,
+    /// The DNS names the CA is limited to (None = made without limits).
+    #[serde(default)]
+    names: Option<Vec<String>>,
     key_pem: String,
 }
 
@@ -67,6 +74,26 @@ fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
 }
 
+/// Addresses a home network, a VPN overlay (100.64/10) or the PC itself uses.
+const LOCAL_NETS: [([u8; 4], u8); 6] =
+    [([10, 0, 0, 0], 8), ([172, 16, 0, 0], 12), ([192, 168, 0, 0], 16), ([100, 64, 0, 0], 10), ([169, 254, 0, 0], 16), ([127, 0, 0, 0], 8)];
+
+fn is_local_net(ip: &IpAddr) -> bool {
+    let IpAddr::V4(ip) = ip else { return false };
+    LOCAL_NETS.iter().any(|&(net, bits)| (u32::from(*ip) ^ u32::from_be_bytes(net)) >> (32 - bits as u32) == 0)
+}
+
+/// The names this PC goes by.
+fn dns_names(hostname: &str) -> Vec<String> {
+    let mut dns = vec!["localhost".to_owned()];
+    let host = hostname.trim().to_ascii_lowercase();
+    if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        dns.push(host.clone());
+        dns.push(format!("{host}.local"));
+    }
+    dns
+}
+
 fn ca_params(cn: &str) -> CertificateParams {
     let mut p = CertificateParams::default();
     let mut dn = DistinguishedName::new();
@@ -80,18 +107,26 @@ fn ca_params(cn: &str) -> CertificateParams {
 
 fn load_or_create_ca(path: &PathBuf, hostname: &str) -> Result<CaFile, String> {
     if let Some(ca) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<CaFile>(&b).ok()) {
+        steamlink_net::store::restrict(path);
         return Ok(ca);
     }
     let key = KeyPair::generate().map_err(|e| e.to_string())?;
     let cn = format!("steamlink-host CA ({hostname})");
     let mut p = ca_params(&cn);
     set_validity(&mut p, 3650);
+    let names = dns_names(hostname);
+    p.name_constraints = Some(NameConstraints {
+        permitted_subtrees: LOCAL_NETS
+            .iter()
+            .map(|&(net, bits)| GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix(net, bits)))
+            .chain(names.iter().cloned().map(GeneralSubtree::DnsName))
+            .collect(),
+        excluded_subtrees: Vec::new(),
+    });
     let cert = p.self_signed(&key).map_err(|e| e.to_string())?;
-    let ca = CaFile { cn, cert_pem: cert.pem(), key_pem: key.serialize_pem() };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(path, serde_json::to_vec_pretty(&ca).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let ca = CaFile { cn, names: Some(names), cert_pem: cert.pem(), key_pem: key.serialize_pem() };
+    let json = serde_json::to_vec_pretty(&ca).map_err(|e| e.to_string())?;
+    steamlink_net::store::write_private(path, &json).map_err(|e| e.to_string())?;
     info!(path = %path.display(), "made the control panel's certificate authority");
     Ok(ca)
 }
@@ -109,14 +144,10 @@ impl Tls {
         dn.push(DnType::CommonName, format!("steamlink-host ({hostname})"));
         p.distinguished_name = dn;
         let mut sans: Vec<SanType> = vec![SanType::IpAddress([127, 0, 0, 1].into())];
-        sans.extend(ips.iter().copied().filter(|ip| !ip.is_loopback()).map(SanType::IpAddress));
-        let mut dns = vec!["localhost".to_owned()];
-        let host = hostname.trim().to_ascii_lowercase();
-        if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            dns.push(host.clone());
-            dns.push(format!("{host}.local"));
-        }
-        for d in dns {
+        sans.extend(ips.iter().copied().filter(|ip| !ip.is_loopback() && (ca.names.is_none() || is_local_net(ip))).map(SanType::IpAddress));
+        // A name outside the CA's limits would make the whole certificate invalid
+        // (the PC may have been renamed since).
+        for d in dns_names(hostname).into_iter().filter(|d| ca.names.as_ref().is_none_or(|n| n.contains(d))) {
             if let Ok(name) = d.try_into() {
                 sans.push(SanType::DnsName(name));
             }
@@ -174,6 +205,13 @@ mod tests {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(20_819), (2027, 1, 1));
         assert_eq!(civil(19_782), (2024, 2, 29));
+    }
+
+    #[test]
+    fn local_networks() {
+        for (ip, local) in [("192.168.1.5", true), ("172.31.0.1", true), ("172.32.0.1", false), ("100.100.1.1", true), ("8.8.8.8", false)] {
+            assert_eq!(is_local_net(&ip.parse().unwrap()), local, "{ip}");
+        }
     }
 
     #[test]

@@ -30,6 +30,8 @@ pub struct HostStatus {
     pub fill: bool,
     /// Keep the mouse pointer inside the streamed monitor/window.
     pub confine: bool,
+    /// How the box is connected: "wifi" or "cable".
+    pub link: String,
     /// Encoder bitrate right now (adaptive).
     pub bitrate_kbps: u32,
     /// The limit set on the panel.

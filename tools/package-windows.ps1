@@ -3,7 +3,8 @@
 # Contents: steamlink-host.exe, the FFmpeg DLLs it loads at run time, the
 # MinGW runtime DLLs the exe needs (GNU toolchain builds), README and licences.
 # The FFmpeg flavour is whatever tools\fetch-ffmpeg.ps1 installed (gpl = with
-# x264; use -Flavor lgpl there for a build without GPL code).
+# x264; use -Flavor lgpl there for a build without GPL code), or the one in
+# the FFMPEG_DIR environment variable.
 param([switch]$SkipBuild)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -11,16 +12,21 @@ Set-Location $root
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $name = "steamlink-host-$version-windows-x64"
-$ffmpeg = Join-Path $root "third_party\ffmpeg-windows"
+$ffmpeg = if ($env:FFMPEG_DIR) { $env:FFMPEG_DIR } else { Join-Path $root "third_party\ffmpeg-windows" }
 if (-not (Test-Path "$ffmpeg\bin\avcodec-*.dll")) { & powershell -File tools\fetch-ffmpeg.ps1 }
 
 if (-not $SkipBuild) {
-    cargo build --release
+    # Keep this PC's folder names (and user name) out of the exe.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+    $oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo$([char]0x1f)--remap-path-prefix=$root=steamlink-host"
+    try { cargo build --release } finally { $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags }
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 }
-$exe = Join-Path $root "target\release\steamlink-host.exe"
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
+$exe = Join-Path $target "release\steamlink-host.exe"
 
-# A fresh folder each time (named after the version and time; nothing is deleted).
+# A fresh folder each time (named after the version and time).
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $out = Join-Path $root "dist\$name-$stamp"
 New-Item -ItemType Directory $out -Force | Out-Null
@@ -32,6 +38,7 @@ Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE $out
 # Where the sources of everything in the package are (GPL: the FFmpeg build includes x264/x265).
 $ffver = & "$ffmpeg\bin\ffmpeg.exe" -hide_banner -version 2>&1 | Select-Object -First 1
 $ffcfg = & "$ffmpeg\bin\ffmpeg.exe" -hide_banner -version 2>&1 | Select-String "^configuration:" | ForEach-Object { $_.Line }
+$build = if (Test-Path "$ffmpeg\BUILD.txt") { (Get-Content "$ffmpeg\BUILD.txt" -Raw).Trim() } else { "ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip" }
 $commit = if ("$ffver" -match "-g([0-9a-f]{7,})") { $Matches[1] } else { "" }
 @"
 steamlink-host $version - sources of this package
@@ -48,7 +55,7 @@ FFmpeg shared libraries (the *.dll files; licence: GPL version 3, see FFMPEG-LIC
   FFmpeg source:  https://github.com/FFmpeg/FFmpeg/tree/$commit
   Build scripts (they fetch and build every bundled library at pinned versions):
                   https://github.com/FFmpeg-Builds/FFmpeg-Builds
-  Build file:     ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip
+  Build file:     $build
   $ffcfg
 
 Written offer: for three years after this release, the complete corresponding
@@ -72,7 +79,18 @@ if ($objdump) {
     Write-Warning "objdump not found: MinGW runtime DLLs were not checked"
 }
 
+$new = "$out.zip"
+Compress-Archive -Path "$out\*" -DestinationPath $new
+
+# Only the newest package stays: remove the older Windows packages, except one
+# that a running steamlink-host was started from.
+$running = @(Get-Process steamlink-host -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | Where-Object { $_ } | Split-Path -Parent)
+Get-ChildItem (Join-Path $root "dist") | Where-Object {
+    $_.Name -match '^steamlink-host-[0-9.]+-windows-x64(-\d{8}-\d{6})?(\.zip)?$' -and $_.FullName -ne $out -and $_.FullName -ne $new
+} | ForEach-Object {
+    if ($running -contains $_.FullName) { Write-Warning "still running, kept: $($_.FullName)" }
+    else { Write-Host "old package removed: $($_.Name)"; Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+}
 $zip = Join-Path $root "dist\$name.zip"
-if (Test-Path $zip) { $zip = Join-Path $root "dist\$name-$stamp.zip" }
-Compress-Archive -Path "$out\*" -DestinationPath $zip
+Move-Item -LiteralPath $new $zip
 Write-Host "Package: $zip"

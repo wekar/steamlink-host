@@ -8,6 +8,39 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+/// Make a file readable by this user only (Linux; on Windows the profile
+/// folder's permissions already do that).
+pub fn restrict(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            warn!("cannot protect {}: {e}", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Replace a file that holds keys: complete or not at all, and never readable
+/// by other users.
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
+    restrict(&tmp);
+    f.write_all(data)?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedDevice {
     /// The box's device id (its discovery `client_id`).
@@ -45,6 +78,7 @@ impl Store {
             Ok(bytes) => {
                 let mut s: Store = serde_json::from_slice(&bytes)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                restrict(&path);
                 s.path = path;
                 Ok(s)
             }
@@ -58,12 +92,7 @@ impl Store {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).expect("serializable"))?;
-        std::fs::rename(&tmp, &self.path)
+        write_private(&self.path, &serde_json::to_vec_pretty(self).expect("serializable"))
     }
 
     pub fn path(&self) -> &std::path::Path {

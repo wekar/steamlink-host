@@ -31,8 +31,8 @@ fn main() {
         let phase = t0.elapsed().as_secs_f32();
         if step == 0 && phase > 1.5 {
             println!("  {frames} frames, longest gap {gap:?}");
-            let s = src.set_display(1);
-            println!("monitor 1 at 1080p: picture {s:?}");
+            src.set_display(1);
+            println!("monitor 1 at 1080p");
             (frames, gap, step) = (0, Duration::ZERO, 1);
         }
         if step == 1 && phase > 2.7 {
@@ -48,6 +48,7 @@ fn main() {
                 last = Instant::now();
                 out.write_all(&data).unwrap();
             }
+            Ok(MediaFrame::Opened(r)) => println!("  opened: {r:?}"),
             Ok(_) => {}
             Err(_) => std::thread::sleep(Duration::from_millis(1)),
         }

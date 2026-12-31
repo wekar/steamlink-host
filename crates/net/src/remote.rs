@@ -189,9 +189,12 @@ impl State {
             },
             Some(kind::PAIR_CONFIRMED) => {
                 let result = PairConfirmed::decode(body).map(|c| c.result).unwrap_or(-1);
-                self.on_authorization_confirmed(sender, result);
+                self.on_authorization_confirmed(from, sender, result);
             }
             Some(kind::PAIR_CANCEL) => {
+                if !self.pending.as_ref().is_some_and(|p| p.from.ip() == from.ip()) {
+                    return debug!(%from, "pairing cancelled by a device that is not pairing");
+                }
                 info!(%from, "the box cancelled pairing");
                 self.pending = None;
                 self.ctx.set_pairing(None, Some("The box cancelled pairing.".into()));
@@ -268,7 +271,8 @@ impl State {
                 return self.send_raw(from, &resp).await; // retransmission of a request we answered
             }
         } else {
-            let name = req.name.clone().unwrap_or_else(|| "Steam Link".into());
+            let name: String = req.name.as_deref().unwrap_or("").chars().filter(|c| !c.is_control()).take(64).collect();
+            let name = if name.trim().is_empty() { "Steam Link".to_owned() } else { name };
             info!("");
             info!("==> Pairing request from \"{name}\" ({from}).");
             info!("==> Type the 4-digit PIN shown on the TV and press Enter.");
@@ -322,7 +326,16 @@ impl State {
         self.send_raw(from, &pkt).await;
     }
 
-    fn on_authorization_confirmed(&mut self, device_id: u64, result: i32) {
+    fn on_authorization_confirmed(&mut self, from: SocketAddr, device_id: u64, result: i32) {
+        // Anyone on the network can send this message, and a "failed" one forgets
+        // the box: only the box we just answered may do that.
+        let expected = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.device_id == device_id && p.from.ip() == from.ip() && p.response.is_some());
+        if !expected {
+            return debug!(%from, device_id, result, "pairing result from a device that is not pairing");
+        }
         if result == pair_result::OK {
             info!(device_id, "pairing complete");
             self.pending = None;

@@ -25,10 +25,12 @@
 #include <libswresample/version_major.h>
 #include <libswscale/version_major.h>
 #include <libavutil/opt.h>
+#include <libavutil/time.h>
 #include <libavutil/hwcontext.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <dwmapi.h>
 typedef HMODULE lib_t;
 #else
 #include <dlfcn.h>
@@ -43,6 +45,8 @@ FN(av_frame_alloc);
 FN(av_frame_free);
 FN(av_frame_unref);
 FN(av_frame_get_buffer);
+FN(av_frame_ref);
+FN(av_gettime_relative);
 FN(av_frame_make_writable);
 FN(av_dict_set);
 FN(av_dict_free);
@@ -78,6 +82,13 @@ FN(avcodec_parameters_to_context);
 FN(avcodec_send_packet);
 FN(avcodec_receive_frame);
 FN(av_buffersrc_add_frame_flags);
+FN(av_buffersrc_parameters_alloc);
+FN(av_buffersrc_parameters_set);
+FN(av_free);
+FN(avfilter_get_by_name);
+FN(avfilter_graph_alloc_filter);
+FN(avfilter_init_str);
+FN(avfilter_link);
 FN(av_find_input_format);
 FN(avformat_open_input);
 FN(avformat_find_stream_info);
@@ -155,6 +166,8 @@ int lav_load(const char *dir) {
     LOAD(util, av_frame_free);
     LOAD(util, av_frame_unref);
     LOAD(util, av_frame_get_buffer);
+    LOAD(util, av_frame_ref);
+    LOAD(util, av_gettime_relative);
     LOAD(util, av_frame_make_writable);
     LOAD(util, av_dict_set);
     LOAD(util, av_dict_free);
@@ -170,6 +183,13 @@ int lav_load(const char *dir) {
     LOAD(codec, avcodec_send_packet);
     LOAD(codec, avcodec_receive_frame);
     LOAD(filter, av_buffersrc_add_frame_flags);
+    LOAD(filter, av_buffersrc_parameters_alloc);
+    LOAD(filter, av_buffersrc_parameters_set);
+    LOAD(util, av_free);
+    LOAD(filter, avfilter_get_by_name);
+    LOAD(filter, avfilter_graph_alloc_filter);
+    LOAD(filter, avfilter_init_str);
+    LOAD(filter, avfilter_link);
     LOAD(format, av_find_input_format);
     LOAD(format, avformat_open_input);
     LOAD(format, avformat_find_stream_info);
@@ -217,9 +237,10 @@ const char *lav_error(void) { return g_load_error; }
 
 typedef struct LavConfig {
     const char *encoder;   // "h264_nvenc", "libx264", "h264_amf", "h264_qsv"
-    // Capture. Either a source filter chain (Windows: "ddagrab=output_idx=0:framerate=60"),
-    // or, if input_format is set, an input device (Linux: "x11grab") whose
-    // frames then go through `graph` (a filter chain, "" = as they are).
+    // Capture: a source filter (Windows: "ddagrab=output_idx=0:framerate=60"),
+    // or, if input_format is set, an input device (Linux: "x11grab").
+    const char *source;
+    // Filter chain between the capture and the encoder ("" = frames as they are).
     const char *graph;
     const char *input_format;  // "" or e.g. "x11grab"
     const char *input_url;     // e.g. ":0.0+1920,0"
@@ -236,39 +257,97 @@ typedef struct LavConfig {
     const char *tune;
 } LavConfig;
 
-typedef struct LavEnc {
+// The replaceable half: filters + encoder. A new one can be opened while the
+// old one still encodes, and is swapped in between two frames.
+typedef struct LavStage {
     AVFilterGraph *graph;
     AVFilterContext *src;
     AVFilterContext *sink;
-    AVFormatContext *input;
-    AVCodecContext *dec;
-    AVFrame *dframe;
-    AVPacket *ipkt;
-    int stream;
     AVBufferRef *hwdev;
-    char chain[1024];
     AVCodecContext *enc;
     AVFrame *frame;
     AVPacket *pkt;
-    LavConfig cfg;
-    char encoder[64], preset[32], tune[32];
+    LavConfig cfg;  // numbers only
+    char chain[1024], encoder[64], preset[32], tune[32];
     int is_x264;
     int64_t frames;
+    int applied_kbps;
+    int id;
+    char err[512];
+} LavStage;
+
+// What the capture produces (known from its first frame, then fixed).
+typedef struct SourceInfo {
+    int w, h, format;
+    AVRational tb;
+    enum AVColorSpace space;
+    enum AVColorRange range;
+    AVBufferRef *hw_frames;
+} SourceInfo;
+
+#ifdef _WIN32
+// A window's own picture, also while others cover it: DWM draws it into a
+// bitmap (PrintWindow). No border around the window, unlike
+// Windows.Graphics.Capture on Windows 10.
+typedef struct WindowGrab {
+    HWND hwnd;
+    int x, y, w, h;  // the part to take, from the visible frame's corner
+    HDC dc;
+    HBITMAP bmp;
+    HGDIOBJ old;
+    uint8_t *bits;
+    int bw, bh;      // bitmap size
+    int fps, taken;
+    int64_t start, due;  // microseconds
+} WindowGrab;
+#endif
+
+typedef struct LavEnc {
+    // The capture: a filter graph or an input device.
+    AVFilterGraph *graph;
+    AVFilterContext *sink;
+    AVFormatContext *input;
+    AVCodecContext *dec;
+    AVPacket *ipkt;
+    int stream;
+#ifdef _WIN32
+    WindowGrab *win;
+#endif
+    AVFrame *sframe;
+    SourceInfo info;
+    // Window capture delivers as many frames as the monitor shows: take
+    // every one that is due (seconds; 0 = take all).
+    double frame_time, due;
+    // Like Steam, a picture that did not change is sent only now and then
+    // (SAME_EVERY): 60 copies a second would only fill the Wi-Fi.
+    int dda;                       // the source is ddagrab
+    int same;                      // sframe shows what the one before did
+    uint8_t *shown[2];             // ddagrab: the texture it came in
+    AVFrame *last;                 // window: the picture before
+    int64_t taken, sent;           // when sframe was captured / last encoded (us)
+    _Atomic int info_ready;
+    LavStage *stage;               // used by lav_next only
+    _Atomic(LavStage *) next;      // waits to be swapped in
+    _Atomic(LavStage *) retired;   // swapped out, to be freed by lav_reap
+    _Atomic int next_id;
     _Atomic int want_idr;
     _Atomic int bitrate_kbps;
-    int applied_kbps;
     char err[512];
 } LavEnc;
 
-static void set_err(LavEnc *e, const char *what, int code) {
+#define SAME_EVERY 40000  // microseconds
+
+static void put_err(char *dst, size_t n, const char *what, int code) {
     char buf[256] = "";
     if (code) p_av_strerror(code, buf, sizeof buf);
-    snprintf(e->err, sizeof e->err, "%s%s%s", what, code ? ": " : "", buf);
+    snprintf(dst, n, "%s%s%s", what, code ? ": " : "", buf);
 }
+
+#define set_err(x, what, code) put_err((x)->err, sizeof (x)->err, what, code)
 
 const char *lav_last_error(LavEnc *e) { return e->err; }
 
-static void apply_rate(LavEnc *e, int kbps) {
+static void apply_rate(LavStage *e, int kbps) {
     AVCodecContext *c = e->enc;
     int64_t b = (int64_t)kbps * 1000;
     int fps = e->cfg.fps > 0 ? e->cfg.fps : 60;
@@ -288,7 +367,7 @@ static void apply_rate(LavEnc *e, int kbps) {
     e->applied_kbps = kbps;
 }
 
-static int open_encoder(LavEnc *e) {
+static int open_encoder(LavStage *e, int kbps) {
     const AVCodec *codec = p_avcodec_find_encoder_by_name(e->encoder);
     if (!codec) {
         set_err(e, "encoder not available in this FFmpeg build", 0);
@@ -310,7 +389,7 @@ static int open_encoder(LavEnc *e) {
     c->profile = AV_PROFILE_H264_HIGH;
     AVBufferRef *hw = p_av_buffersink_get_hw_frames_ctx(e->sink);
     if (hw) c->hw_frames_ctx = p_av_buffer_ref(hw);
-    apply_rate(e, atomic_load(&e->bitrate_kbps));
+    apply_rate(e, kbps);
 
     AVDictionary *o = NULL;
     if (!strcmp(e->encoder, "h264_nvenc")) {
@@ -353,30 +432,104 @@ static int open_encoder(LavEnc *e) {
     return 0;
 }
 
+static void stage_free(LavStage *s) {
+    if (!s) return;
+    if (s->enc) p_avcodec_free_context(&s->enc);
+    if (s->graph) p_avfilter_graph_free(&s->graph);
+    if (s->hwdev) p_av_buffer_unref(&s->hwdev);
+    if (s->frame) p_av_frame_free(&s->frame);
+    if (s->pkt) p_av_packet_free(&s->pkt);
+    free(s);
+}
+
+static LavStage *stage_new(const LavConfig *cfg) {
+    LavStage *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->cfg = *cfg;
+    snprintf(s->encoder, sizeof s->encoder, "%s", cfg->encoder ? cfg->encoder : "h264_nvenc");
+    snprintf(s->preset, sizeof s->preset, "%s", cfg->preset ? cfg->preset : "");
+    snprintf(s->tune, sizeof s->tune, "%s", cfg->tune ? cfg->tune : "");
+    snprintf(s->chain, sizeof s->chain, "%s", cfg->graph && *cfg->graph ? cfg->graph : "null");
+    s->is_x264 = !strcmp(s->encoder, "libx264");
+    s->frame = p_av_frame_alloc();
+    s->pkt = p_av_packet_alloc();
+    if (!s->frame || !s->pkt) {
+        stage_free(s);
+        return NULL;
+    }
+    int r = 0;
+    if (cfg->hwdevice && *cfg->hwdevice) {
+        enum AVHWDeviceType t = !strcmp(cfg->hwdevice, "vaapi") ? AV_HWDEVICE_TYPE_VAAPI
+                              : !strcmp(cfg->hwdevice, "cuda") ? AV_HWDEVICE_TYPE_CUDA
+                                                               : AV_HWDEVICE_TYPE_NONE;
+        r = p_av_hwdevice_ctx_create(&s->hwdev, t, cfg->hwdevice_path && *cfg->hwdevice_path ? cfg->hwdevice_path : NULL,
+                                     NULL, 0);
+        if (r < 0) set_err(s, "could not open the GPU for encoding", r);
+    }
+    // The caller's strings are not kept.
+    s->cfg.encoder = s->cfg.preset = s->cfg.tune = s->cfg.graph = s->cfg.source = NULL;
+    s->cfg.input_format = s->cfg.input_url = s->cfg.input_options = s->cfg.hwdevice = s->cfg.hwdevice_path = NULL;
+    return s;
+}
+
+// Connect the stage to frames like `in` and open its encoder.
+static int stage_open(LavStage *s, const SourceInfo *in, int kbps) {
+    if (s->err[0]) return -1;  // the GPU did not open
+    char full[1200];
+    snprintf(full, sizeof full, "%s,buffersink@out", s->chain);
+    s->graph = p_avfilter_graph_alloc();
+    if (!s->graph) return -1;
+    int r = -1;
+    AVFilterInOut *open_in = NULL, *open_out = NULL;
+    AVBufferSrcParameters *par = p_av_buffersrc_parameters_alloc();
+    s->src = p_avfilter_graph_alloc_filter(s->graph, p_avfilter_get_by_name("buffer"), "in");
+    if (par && s->src) {
+        par->format = in->format;
+        par->width = in->w;
+        par->height = in->h;
+        par->time_base = in->tb;
+        par->color_space = in->space;
+        par->color_range = in->range;
+        par->sample_aspect_ratio = (AVRational){1, 1};
+        par->hw_frames_ctx = in->hw_frames;  // the filter takes its own reference
+        r = p_av_buffersrc_parameters_set(s->src, par);
+        if (r >= 0) r = p_avfilter_init_str(s->src, NULL);
+    }
+    p_av_free(par);
+    if (r >= 0) r = p_avfilter_graph_parse2(s->graph, full, &open_in, &open_out);
+    if (r >= 0) r = open_in ? p_avfilter_link(s->src, 0, open_in->filter_ctx, open_in->pad_idx) : AVERROR(EINVAL);
+    p_avfilter_inout_free(&open_in);
+    p_avfilter_inout_free(&open_out);
+    if (r >= 0 && s->hwdev) {
+        for (unsigned i = 0; i < s->graph->nb_filters; i++)
+            s->graph->filters[i]->hw_device_ctx = p_av_buffer_ref(s->hwdev);
+    }
+    if (r >= 0) r = p_avfilter_graph_config(s->graph, NULL);
+    if (r < 0) {
+        set_err(s, "could not set up the picture filters", r);
+        return r;
+    }
+    s->sink = p_avfilter_graph_get_filter(s->graph, "buffersink@out");
+    return open_encoder(s, kbps);
+}
+
 void lav_close(LavEnc *e);
 
-// Build the capture graph. The encoder opens with the first frame (it needs
-// the capture's hardware frame context and size).
-// Configure the filter graph: `desc` plus the sink.
-static int build_graph(LavEnc *e, const char *desc) {
-    char full[2048];
+// The capture's own filter graph: `desc` plus a sink.
+static int build_source(LavEnc *e, const char *desc) {
+    char full[1200];
     snprintf(full, sizeof full, "%s,buffersink@out", desc);
     e->graph = p_avfilter_graph_alloc();
     AVFilterInOut *in = NULL, *out = NULL;
     int r = p_avfilter_graph_parse2(e->graph, full, &in, &out);
     p_avfilter_inout_free(&in);
     p_avfilter_inout_free(&out);
-    if (r >= 0 && e->hwdev) {
-        for (unsigned i = 0; i < e->graph->nb_filters; i++)
-            e->graph->filters[i]->hw_device_ctx = p_av_buffer_ref(e->hwdev);
-    }
     if (r >= 0) r = p_avfilter_graph_config(e->graph, NULL);
     if (r < 0) {
-        set_err(e, "could not set up the capture filters", r);
+        set_err(e, "could not start the screen capture", r);
         return r;
     }
     e->sink = p_avfilter_graph_get_filter(e->graph, "buffersink@out");
-    e->src = p_avfilter_graph_get_filter(e->graph, "buffer@in");
     return 0;
 }
 
@@ -414,10 +567,156 @@ static int open_input(LavEnc *e, const LavConfig *cfg) {
         set_err(e, "could not open the capture decoder", r);
         return r;
     }
-    e->dframe = p_av_frame_alloc();
     e->ipkt = p_av_packet_alloc();
     return 0;
 }
+
+#ifdef _WIN32
+static int64_t now_us(void) {
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return t.QuadPart / f.QuadPart * 1000000 + t.QuadPart % f.QuadPart * 1000000 / f.QuadPart;
+}
+
+static void window_close(WindowGrab *g) {
+    if (!g) return;
+    if (g->dc) {
+        if (g->old) SelectObject(g->dc, g->old);
+        DeleteDC(g->dc);
+    }
+    if (g->bmp) DeleteObject(g->bmp);
+    free(g);
+}
+
+// The mouse pointer, if it is over this window and not over one covering it.
+static void draw_pointer(WindowGrab *g, const RECT *r) {
+    CURSORINFO ci = {.cbSize = sizeof ci};
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
+    if (GetAncestor(WindowFromPoint(ci.ptScreenPos), GA_ROOT) != g->hwnd) return;
+    ICONINFO ii;
+    int hx = 0, hy = 0;
+    if (GetIconInfo((HICON)ci.hCursor, &ii)) {
+        hx = (int)ii.xHotspot;
+        hy = (int)ii.yHotspot;
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    }
+    DrawIconEx(g->dc, ci.ptScreenPos.x - r->left - hx, ci.ptScreenPos.y - r->top - hy, (HICON)ci.hCursor, 0, 0, 0, NULL, DI_NORMAL);
+}
+
+// Draw the window into the bitmap. 0 = done, 1 = nothing new (minimized).
+static int window_draw(WindowGrab *g, RECT *frame, RECT *seen) {
+    if (!IsWindow(g->hwnd)) return AVERROR_EOF;
+    if (IsIconic(g->hwnd)) return 1;
+    if (!GetWindowRect(g->hwnd, frame)) return AVERROR_EOF;
+    if (DwmGetWindowAttribute(g->hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, seen, sizeof *seen) != S_OK) *seen = *frame;
+    int w = frame->right - frame->left, h = frame->bottom - frame->top;
+    if (w <= 0 || h <= 0) return 1;
+    if (w != g->bw || h != g->bh) {
+        BITMAPINFO bi = {.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0}};
+        void *bits = NULL;
+        HBITMAP b = CreateDIBSection(g->dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (!b) return AVERROR(ENOMEM);
+        HGDIOBJ prev = SelectObject(g->dc, b);
+        if (!g->old) g->old = prev;
+        if (g->bmp) DeleteObject(g->bmp);
+        g->bmp = b;
+        g->bits = bits;
+        g->bw = w;
+        g->bh = h;
+    }
+    if (!PrintWindow(g->hwnd, g->dc, 2 /* PW_RENDERFULLCONTENT */)) return AVERROR(EIO);
+    GdiFlush();
+    return 0;
+}
+
+// `spec` = "window=<hwnd>:<x>:<y>:<w>:<h>".
+static int window_open(LavEnc *e, const char *spec, int fps) {
+    unsigned long long hwnd;
+    WindowGrab *g = e->win = calloc(1, sizeof *g);
+    if (!g) return AVERROR(ENOMEM);
+    if (sscanf(spec, "window=%llu:%d:%d:%d:%d", &hwnd, &g->x, &g->y, &g->w, &g->h) != 5 || g->w <= 0 || g->h <= 0) {
+        set_err(e, "bad window to capture", 0);
+        return -1;
+    }
+    g->hwnd = (HWND)(uintptr_t)hwnd;
+    g->fps = fps > 0 ? fps : 60;
+    g->dc = CreateCompatibleDC(NULL);
+    // Some programs (games) cannot be drawn this way and stay black.
+    for (int i = 0; i < 10; i++) {
+        RECT frame, seen;
+        int r = window_draw(g, &frame, &seen);
+        if (r < 0) {
+            set_err(e, "could not draw the window", r);
+            return r;
+        }
+        if (r == 1) break;
+        // Look at its middle: the title bar is drawn in any case.
+        for (int y = g->bh / 4; y < g->bh * 3 / 4; y += 3)
+            for (int x = g->bw / 8; x < g->bw * 7 / 8; x += 3)
+                if (((uint32_t *)g->bits)[y * g->bw + x] & 0xffffff) goto drawn;
+        Sleep(30);
+    }
+    if (!IsIconic(g->hwnd)) {
+        set_err(e, "the window stays black", 0);
+        return -1;
+    }
+drawn:
+    g->start = g->due = now_us();
+    return 0;
+}
+
+static int window_frame(LavEnc *e) {
+    WindowGrab *g = e->win;
+    const int64_t step = 1000000 / g->fps;
+    // Drawing waits for the monitor's next refresh: start half a frame early.
+    int64_t wait = g->due - step / 2 - now_us();
+    if (wait > 1000) Sleep((DWORD)(wait / 1000));
+    RECT frame, seen;
+    int r = window_draw(g, &frame, &seen);
+    if (r < 0) return r;
+    AVFrame *f = e->sframe;
+    f->format = AV_PIX_FMT_BGR0;
+    f->width = g->w;
+    f->height = g->h;
+    f->colorspace = AVCOL_SPC_RGB;
+    f->color_range = AVCOL_RANGE_JPEG;
+    int a = p_av_frame_get_buffer(f, 0);
+    if (a < 0) return a;
+    if (r == 1) {
+        // Minimized: Windows does not draw it, so the last picture stays.
+        while ((wait = g->due - now_us()) > 1000) Sleep((DWORD)(wait / 1000));
+        seen = frame = (RECT){0, 0, g->bw, g->bh};
+        seen.left += g->taken >> 16;
+        seen.top += g->taken & 0xffff;
+    } else {
+        draw_pointer(g, &frame);
+        GdiFlush();
+        g->taken = (seen.left - frame.left) << 16 | ((seen.top - frame.top) & 0xffff);
+    }
+    int ox = seen.left - frame.left + g->x, oy = seen.top - frame.top + g->y;
+    int w = FFMIN(g->w, g->bw - ox), h = FFMIN(g->h, g->bh - oy);  // it may have shrunk
+    if (ox < 0 || oy < 0 || !g->bits) w = h = 0;
+    int same = e->last->data[0] != NULL;
+    for (int y = 0; y < g->h; y++) {
+        uint8_t *to = f->data[0] + (ptrdiff_t)y * f->linesize[0];
+        int n = y < h && w > 0 ? w * 4 : 0;
+        if (n) memcpy(to, g->bits + ((size_t)(y + oy) * g->bw + ox) * 4, n);
+        if (n < g->w * 4) memset(to + n, 0, g->w * 4 - n);
+        if (same) same = !memcmp(to, e->last->data[0] + (ptrdiff_t)y * e->last->linesize[0], (size_t)g->w * 4);
+    }
+    e->same = same;
+    if (!same) {
+        p_av_frame_unref(e->last);
+        if ((a = p_av_frame_ref(e->last, f)) < 0) return a;
+    }
+    int64_t t = now_us();
+    f->pts = t - g->start;
+    g->due = t - g->due > step ? t + step : g->due + step;
+    return 0;
+}
+#endif
 
 // Set up the capture. The encoder opens with the first frame (it needs the
 // capture's frame size and hardware frame context).
@@ -427,70 +726,45 @@ LavEnc *lav_open(const LavConfig *cfg, char *err, int errlen) {
         return NULL;
     }
     LavEnc *e = calloc(1, sizeof *e);
-    e->cfg = *cfg;
-    snprintf(e->encoder, sizeof e->encoder, "%s", cfg->encoder ? cfg->encoder : "h264_nvenc");
-    snprintf(e->preset, sizeof e->preset, "%s", cfg->preset ? cfg->preset : "");
-    snprintf(e->tune, sizeof e->tune, "%s", cfg->tune ? cfg->tune : "");
-    snprintf(e->chain, sizeof e->chain, "%s", cfg->graph ? cfg->graph : "");
-    e->cfg.encoder = e->cfg.preset = e->cfg.tune = e->cfg.graph = NULL;
-    e->cfg.input_format = e->cfg.input_url = e->cfg.input_options = e->cfg.hwdevice = e->cfg.hwdevice_path = NULL;
-    e->is_x264 = !strcmp(e->encoder, "libx264");
+    if (!e) {
+        snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
     atomic_store(&e->bitrate_kbps, cfg->bitrate_kbps);
-    e->frame = p_av_frame_alloc();
-    e->pkt = p_av_packet_alloc();
-
-    int r = 0;
-    if (cfg->hwdevice && *cfg->hwdevice) {
-        enum AVHWDeviceType t = !strcmp(cfg->hwdevice, "vaapi") ? AV_HWDEVICE_TYPE_VAAPI
-                              : !strcmp(cfg->hwdevice, "cuda") ? AV_HWDEVICE_TYPE_CUDA
-                                                               : AV_HWDEVICE_TYPE_NONE;
-        r = p_av_hwdevice_ctx_create(&e->hwdev, t, cfg->hwdevice_path && *cfg->hwdevice_path ? cfg->hwdevice_path : NULL,
-                                     NULL, 0);
-        if (r < 0) set_err(e, "could not open the GPU for encoding", r);
-    }
-    if (r >= 0) {
-        if (cfg->input_format && *cfg->input_format)
-            r = open_input(e, cfg);  // the graph is built with the first frame
-        else
-            r = build_graph(e, e->chain);
-    }
+    if (cfg->source && !strncmp(cfg->source, "gfxcapture", 10) && cfg->fps > 0) e->frame_time = 1.0 / cfg->fps;
+    e->dda = cfg->source && !strncmp(cfg->source, "ddagrab", 7);
+    e->sframe = p_av_frame_alloc();
+    e->last = p_av_frame_alloc();
+    e->stage = stage_new(cfg);
+    int r = e->sframe && e->last && e->stage ? 0 : -1;
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);  // the capture thread, like Steam's
+    if (r >= 0 && cfg->source && !strncmp(cfg->source, "window=", 7)) r = window_open(e, cfg->source, cfg->fps);
+    else
+#endif
+    if (r >= 0) r = cfg->input_format && *cfg->input_format ? open_input(e, cfg) : build_source(e, cfg->source);
     if (r < 0) {
-        snprintf(err, errlen, "%s", e->err);
+        snprintf(err, errlen, "%s", e->err[0] ? e->err : "out of memory");
         lav_close(e);
         return NULL;
     }
     return e;
 }
 
-// Next captured (and filtered) frame into e->frame.
+// Next captured frame into e->sframe.
 static int next_frame(LavEnc *e) {
-    if (!e->input) return p_av_buffersink_get_frame(e->sink, e->frame);
+    p_av_frame_unref(e->sframe);
+#ifdef _WIN32
+    if (e->win) return window_frame(e);
+#endif
+    if (!e->input) return p_av_buffersink_get_frame(e->sink, e->sframe);
     for (;;) {
-        if (e->graph) {
-            int r = p_av_buffersink_get_frame(e->sink, e->frame);
-            if (r != AVERROR(EAGAIN)) return r;
-        }
-        int r = p_avcodec_receive_frame(e->dec, e->dframe);
-        if (r == AVERROR(EAGAIN)) {
-            r = p_av_read_frame(e->input, e->ipkt);
-            if (r < 0) return r;
-            if (e->ipkt->stream_index == e->stream) r = p_avcodec_send_packet(e->dec, e->ipkt);
-            p_av_packet_unref(e->ipkt);
-            if (r < 0) return r;
-            continue;
-        }
+        int r = p_avcodec_receive_frame(e->dec, e->sframe);
+        if (r != AVERROR(EAGAIN)) return r;
+        r = p_av_read_frame(e->input, e->ipkt);
         if (r < 0) return r;
-        if (!e->graph) {
-            AVRational tb = e->input->streams[e->stream]->time_base;
-            char desc[2048];
-            snprintf(desc, sizeof desc, "buffer@in=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1,%s",
-                     e->dframe->width, e->dframe->height, e->dframe->format, tb.num, tb.den,
-                     *e->chain ? e->chain : "null");
-            r = build_graph(e, desc);
-            if (r < 0) return r;
-        }
-        r = p_av_buffersrc_add_frame_flags(e->src, e->dframe, 0);
-        p_av_frame_unref(e->dframe);
+        if (e->ipkt->stream_index == e->stream) r = p_avcodec_send_packet(e->dec, e->ipkt);
+        p_av_packet_unref(e->ipkt);
         if (r < 0) return r;
     }
 }
@@ -499,36 +773,116 @@ void lav_request_idr(LavEnc *e) { atomic_store(&e->want_idr, 1); }
 
 void lav_set_bitrate(LavEnc *e, int kbps) { atomic_store(&e->bitrate_kbps, kbps); }
 
+// Open another encoder (and filters) for the running capture; may run on any
+// thread while lav_next works. Returns NULL with the reason in err.
+LavStage *lav_prepare(LavEnc *e, const LavConfig *cfg, char *err, int errlen) {
+    if (!atomic_load(&e->info_ready)) {
+        snprintf(err, errlen, "the capture has not started yet");
+        return NULL;
+    }
+    LavStage *s = stage_new(cfg);
+    if (s && stage_open(s, &e->info, atomic_load(&e->bitrate_kbps)) >= 0) return s;
+    snprintf(err, errlen, "%s", s ? s->err : "out of memory");
+    stage_free(s);
+    return NULL;
+}
+
+void lav_discard(LavStage *s) { stage_free(s); }
+
+// Use `s` (from lav_prepare) from the next frame on.
+void lav_swap(LavEnc *e, LavStage *s) { stage_free(atomic_exchange(&e->next, s)); }
+
+// Free the encoder that was swapped out. Returns 1 if there was one.
+int lav_reap(LavEnc *e) {
+    LavStage *s = atomic_exchange(&e->retired, NULL);
+    stage_free(s);
+    return s != NULL;
+}
+
+// Returned by lav_next when the encoder (not the capture) could not be opened.
+#define LAV_NO_ENCODER (-100000)
+
+// How long ago the picture lav_next returned was captured, in microseconds.
+int64_t lav_age(LavEnc *e) { return p_av_gettime_relative() - e->taken; }
+
 // Capture and encode the next frame. On success returns 0 and points `data`
-// at the encoded access unit (valid until the next call). Returns <0 on error.
-int lav_next(LavEnc *e, const uint8_t **data, int *size, int *keyframe, int *width, int *height) {
+// at the encoded access unit (valid until the next call); `stage` changes
+// when another encoder took over. Returns <0 on error.
+int lav_next(LavEnc *e, const uint8_t **data, int *size, int *keyframe, int *width, int *height, int *stage) {
+    LavStage *n = atomic_exchange(&e->next, NULL);
+    if (n) {
+        stage_free(atomic_exchange(&e->retired, e->stage));
+        n->id = atomic_fetch_add(&e->next_id, 1) + 1;
+        e->stage = n;
+    }
+    LavStage *s = e->stage;
+    int r;
     for (;;) {
-        if (e->enc && p_avcodec_receive_packet(e->enc, e->pkt) == 0) {
-            *data = e->pkt->data;
-            *size = e->pkt->size;
-            *keyframe = (e->pkt->flags & AV_PKT_FLAG_KEY) != 0;
-            *width = e->enc->width;
-            *height = e->enc->height;
+        if (s->enc && p_avcodec_receive_packet(s->enc, s->pkt) == 0) {
+            *data = s->pkt->data;
+            *size = s->pkt->size;
+            *keyframe = (s->pkt->flags & AV_PKT_FLAG_KEY) != 0;
+            *width = s->enc->width;
+            *height = s->enc->height;
+            *stage = s->id;
             return 0;
         }
-        p_av_packet_unref(e->pkt);
-        p_av_frame_unref(e->frame);
-        int r = next_frame(e);
+        p_av_packet_unref(s->pkt);
+        r = next_frame(e);
         if (r < 0) {
             set_err(e, "capture failed", r);
             return r;
         }
-        if (!e->enc && open_encoder(e) < 0) return -1;
-        int kbps = atomic_load(&e->bitrate_kbps);
-        if (kbps > 0 && kbps != e->applied_kbps) apply_rate(e, kbps);  // the encoder reconfigures itself
-        if (atomic_exchange(&e->want_idr, 0) || e->frames == 0) {
-            e->frame->pict_type = AV_PICTURE_TYPE_I;
-            e->frame->flags |= AV_FRAME_FLAG_KEY;
-        } else {
-            e->frame->pict_type = AV_PICTURE_TYPE_NONE;
+        e->taken = p_av_gettime_relative();
+        if (e->dda) {
+            // It repeats its last texture when nothing changed.
+            e->same = e->shown[0] == e->sframe->data[0] && e->shown[1] == e->sframe->data[1];
+            e->shown[0] = e->sframe->data[0];
+            e->shown[1] = e->sframe->data[1];
         }
-        e->frames++;
-        r = p_avcodec_send_frame(e->enc, e->frame);
+        if (e->same && s->frames > 0 && !atomic_load(&e->want_idr) && e->taken - e->sent < SAME_EVERY) continue;
+        if (!atomic_load(&e->info_ready)) {
+            e->info.w = e->sframe->width;
+            e->info.h = e->sframe->height;
+            e->info.format = e->sframe->format;
+            e->info.space = e->sframe->colorspace;
+            e->info.range = e->sframe->color_range;
+#ifdef _WIN32
+            if (e->win) e->info.tb = (AVRational){1, 1000000};
+            else
+#endif
+            e->info.tb = e->input ? e->input->streams[e->stream]->time_base : p_av_buffersink_get_time_base(e->sink);
+            if (e->sframe->hw_frames_ctx) e->info.hw_frames = p_av_buffer_ref(e->sframe->hw_frames_ctx);
+            atomic_store(&e->info_ready, 1);
+        }
+        if (e->frame_time > 0 && e->sframe->pts != AV_NOPTS_VALUE) {
+            double t = e->sframe->pts * av_q2d(e->info.tb);
+            if (s->enc && t < e->due - e->frame_time / 4 && t > e->due - 1) continue;
+            e->due = t - e->due > e->frame_time || t < e->due - 1 ? t + e->frame_time : e->due + e->frame_time;
+        }
+        if (!s->enc && stage_open(s, &e->info, atomic_load(&e->bitrate_kbps)) < 0) {
+            snprintf(e->err, sizeof e->err, "%s", s->err);
+            return LAV_NO_ENCODER;
+        }
+        r = p_av_buffersrc_add_frame_flags(s->src, e->sframe, 0);
+        p_av_frame_unref(s->frame);
+        if (r >= 0) r = p_av_buffersink_get_frame(s->sink, s->frame);
+        if (r == AVERROR(EAGAIN)) continue;
+        if (r < 0) {
+            set_err(e, "picture filters failed", r);
+            return r;
+        }
+        int kbps = atomic_load(&e->bitrate_kbps);
+        if (kbps > 0 && kbps != s->applied_kbps) apply_rate(s, kbps);  // the encoder reconfigures itself
+        if (atomic_exchange(&e->want_idr, 0) || s->frames == 0) {
+            s->frame->pict_type = AV_PICTURE_TYPE_I;
+            s->frame->flags |= AV_FRAME_FLAG_KEY;
+        } else {
+            s->frame->pict_type = AV_PICTURE_TYPE_NONE;
+        }
+        s->frames++;
+        e->sent = e->taken;
+        r = p_avcodec_send_frame(s->enc, s->frame);
         if (r < 0) {
             set_err(e, "encoding failed", r);
             return r;
@@ -538,15 +892,19 @@ int lav_next(LavEnc *e, const uint8_t **data, int *size, int *keyframe, int *wid
 
 void lav_close(LavEnc *e) {
     if (!e) return;
-    if (e->enc) p_avcodec_free_context(&e->enc);
+    stage_free(e->stage);
+    stage_free(atomic_exchange(&e->next, NULL));
+    stage_free(atomic_exchange(&e->retired, NULL));
+    if (e->info.hw_frames) p_av_buffer_unref(&e->info.hw_frames);
+    if (e->sframe) p_av_frame_free(&e->sframe);
+    if (e->last) p_av_frame_free(&e->last);
+#ifdef _WIN32
+    window_close(e->win);
+#endif
     if (e->graph) p_avfilter_graph_free(&e->graph);
     if (e->dec) p_avcodec_free_context(&e->dec);
     if (e->input) p_avformat_close_input(&e->input);
-    if (e->dframe) p_av_frame_free(&e->dframe);
     if (e->ipkt) p_av_packet_free(&e->ipkt);
-    if (e->hwdev) p_av_buffer_unref(&e->hwdev);
-    if (e->frame) p_av_frame_free(&e->frame);
-    if (e->pkt) p_av_packet_free(&e->pkt);
     free(e);
 }
 

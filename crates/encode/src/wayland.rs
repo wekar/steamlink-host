@@ -194,6 +194,8 @@ async fn portal(window: bool, token_file: PathBuf) -> Result<PortalResult, Strin
         }
         if let Err(err) = std::fs::write(&token_file, t) {
             warn!("cannot save the portal token: {err}");
+        } else {
+            steamlink_net::store::restrict(&token_file);
         }
     }
     let stream = streams.streams().first().ok_or("screen sharing portal: no stream")?;

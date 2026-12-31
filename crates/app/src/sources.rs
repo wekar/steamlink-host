@@ -191,8 +191,8 @@ mod imp {
         }
     }
 
-    /// Bring a window to the front (restored if minimized): Desktop
-    /// Duplication streams what is on the screen.
+    /// Bring a window to the front (restored if minimized), so the
+    /// box's mouse and keyboard work in it.
     pub fn focus(id: u64) {
         let hwnd = id as usize as HWND;
         unsafe {

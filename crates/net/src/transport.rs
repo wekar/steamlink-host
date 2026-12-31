@@ -182,6 +182,10 @@ pub struct TxChannel {
     unacked: VecDeque<Unacked>,
 }
 
+/// Reliable packets further ahead of the next expected one than this are
+/// dropped (the sender repeats them), so a stranger cannot fill the memory.
+const MAX_AHEAD: u16 = 4096;
+
 /// Receiver state of one channel's reliable stream: in-order delivery with
 /// fragment reassembly.
 #[derive(Default)]
@@ -203,6 +207,9 @@ impl RxChannel {
         if id_newer(self.expected, h.packet_id) {
             return Vec::new(); // duplicate of something already delivered
         }
+        if h.packet_id.wrapping_sub(self.expected) > MAX_AHEAD {
+            return Vec::new();
+        }
         self.pending.entry(h.packet_id).or_insert_with(|| (h, payload.to_vec()));
 
         let mut out = Vec::new();
@@ -210,6 +217,9 @@ impl RxChannel {
             let Some((first, data)) = self.pending.get(&self.expected) else { break };
             let n = if first.ptype == ptype::RELIABLE { first.frag } else { 0 };
             // All fragments present?
+            if self.pending.len() <= n as usize {
+                break;
+            }
             let ids: Vec<u16> = (0..=n).map(|i| self.expected.wrapping_add(i)).collect();
             if !ids.iter().all(|id| self.pending.contains_key(id)) {
                 break;
@@ -359,7 +369,8 @@ impl Link {
 
     /// The box acknowledged everything up to and including `packet_id`.
     pub fn on_ack(&mut self, channel: u8, packet_id: u16) {
-        let q = &mut self.tx[channel as usize].unacked;
+        let Some(tx) = self.tx.get_mut(channel as usize) else { return };
+        let q = &mut tx.unacked;
         while q.front().is_some_and(|u| !id_newer(u.id, packet_id)) {
             q.pop_front();
         }
@@ -451,5 +462,21 @@ mod tests {
         assert_eq!(got, vec![b"abcd".to_vec(), b"z".to_vec()]);
         assert_eq!(rx.last_in_order, Some(7));
         assert!(rx.push(mk(ptype::RELIABLE, 0, 7), b"z").is_empty()); // duplicate
+        // Far ahead of the next expected id (8): not kept.
+        assert!(rx.push(mk(ptype::RELIABLE, 0, 8 + MAX_AHEAD + 1), b"far").is_empty());
+        assert!(rx.pending.is_empty());
+        // A first packet claiming 65535 fragments just waits.
+        assert!(rx.push(mk(ptype::RELIABLE, u16::MAX, 8), b"x").is_empty());
+        assert_eq!(rx.pending.len(), 1);
+    }
+
+    #[test]
+    fn ack_for_a_channel_that_does_not_exist_is_ignored() {
+        let mut l = Link::new(1, 2, 1300);
+        l.send_reliable(1, b"hello");
+        l.on_ack(200, 0);
+        assert_eq!(l.unacked_count(), 1);
+        l.on_ack(1, 0);
+        assert_eq!(l.unacked_count(), 0);
     }
 }

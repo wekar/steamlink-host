@@ -36,9 +36,19 @@ const CHANNEL_CONTROL: u8 = 1;
 const CHANNEL_AUDIO: u8 = 3;
 const CHANNEL_VIDEO: u8 = 4;
 const MTU: usize = 1300;
-/// Media packets are spread out at this rate instead of leaving in one burst:
-/// a burst (a keyframe is 100+ packets) overflows the box's receive buffer.
-const PACE_BYTES_PER_SEC: f64 = 80_000_000.0 / 8.0;
+/// More video than this waiting to be sent is too late to be useful: it is
+/// dropped and the picture starts again with a keyframe.
+const MAX_BACKLOG: Duration = Duration::from_millis(250);
+/// This much leaves at once. Steam sends every picture in one go (measured: 58 kB
+/// in 2 ms, usual pictures in 0.05 ms), and on Wi-Fi that is the best way: the
+/// access point passes packets that arrive together on in one transmission,
+/// while packets that trickle in each need their own. Only what is beyond it
+/// (a very large picture) is spread out, as it could overflow the box's buffer.
+const BURST_BYTES: f64 = 64.0 * 1024.0;
+/// Socket buffers, as large as Steam's.
+const SOCKET_BUFFER: usize = 4 << 20;
+/// How long the extra error correction stays on after a lost picture.
+const FEC_BOOST_TIME: Duration = Duration::from_secs(20);
 /// The box drops the session after a few seconds of silence.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -84,21 +94,17 @@ pub trait MediaSource: Send {
     fn stop(&mut self);
     /// Change where the sound plays, also in the middle of a stream.
     fn set_audio(&mut self, _out: AudioOut) {}
-    /// Stream another monitor. If capture is running it restarts and the new
-    /// picture size is returned.
-    fn set_display(&mut self, _index: u32) -> Option<(u32, u32)> {
-        None
-    }
-    /// Capture a window or change the picture size. If capture is running it
-    /// restarts and the new picture size is returned.
-    fn set_capture(&mut self, _c: &CaptureSettings) -> Option<(u32, u32)> {
-        None
-    }
-    /// Use another video encoder. If capture is running it restarts and the
-    /// new picture size is returned.
-    fn set_encoder(&mut self, _name: &str) -> Result<Option<(u32, u32)>, String> {
+    /// Stream another monitor. While capturing, this and the next two return
+    /// at once; the outcome comes as [`MediaFrame::Opened`].
+    fn set_display(&mut self, _index: u32) {}
+    /// Capture a window or change the picture size.
+    fn set_capture(&mut self, _c: &CaptureSettings) {}
+    /// Use another video encoder. True if an outcome will follow.
+    fn set_encoder(&mut self, _name: &str) -> Result<bool, String> {
         Err("this backend cannot switch encoders".into())
     }
+    /// The last change did not work: go back to the settings still streaming.
+    fn change_failed(&mut self) {}
     /// An Opus encoder for the session's audio, if this source can make one.
     fn opus_encoder(&self, _channels: u32) -> Option<Box<dyn AudioEncoder>> {
         None
@@ -148,12 +154,68 @@ impl Reply {
     }
 }
 
+/// How the Steam Link box is connected. The box does not tell, so the user does.
+///
+/// A picture leaves in one go up to `BURST_BYTES`, the rest of it at `pace`.
+/// `max_kbps` leaves room for the encoder's peaks (1.2x), 20 % error
+/// correction and the packet headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BoxLink {
+    /// 7.5 to 10 Mbit/s: what the box takes over Wi-Fi without hitches.
+    #[default]
+    Wifi,
+    /// The box's Ethernet port is a 100 Mbit/s one (~95 Mbit/s of packets).
+    Cable,
+}
+
+impl BoxLink {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wifi => "wifi",
+            Self::Cable => "cable",
+        }
+    }
+    /// The highest video bitrate this connection can carry.
+    pub fn max_kbps(self) -> u32 {
+        match self {
+            Self::Wifi => 10_000,
+            Self::Cable => 60_000,
+        }
+    }
+    /// The bitrate limit when the user did not choose one.
+    pub fn default_kbps(self) -> u32 {
+        match self {
+            Self::Wifi => 10_000,
+            Self::Cable => 30_000,
+        }
+    }
+    fn pace_bytes_per_sec(self) -> f64 {
+        match self {
+            Self::Wifi => 80_000_000.0 / 8.0,
+            Self::Cable => 90_000_000.0 / 8.0,
+        }
+    }
+}
+
+impl std::str::FromStr for BoxLink {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "wifi" => Ok(Self::Wifi),
+            "cable" => Ok(Self::Cable),
+            o => Err(format!("unknown connection {o:?} (wifi, cable)")),
+        }
+    }
+}
+
 /// Commands for the running stream server.
 #[derive(Debug, Clone)]
 pub enum Command {
     SetAudio(AudioOut),
     SetDisplay(u32),
     SetBitrate(u32),
+    /// How the box is connected; also sets the bitrate limit (kbit/s).
+    SetLink(BoxLink, u32),
     /// Switch the video encoder (nvenc, amf, qsv, vaapi, x264). The reply says
     /// whether it opened; if not, the previous encoder keeps streaming.
     SetEncoder(String, Reply),
@@ -170,8 +232,11 @@ pub mod anyhow_like {
 
 #[derive(Debug)]
 pub enum MediaFrame {
-    /// One H.264 access unit, Annex-B.
-    Video { data: Vec<u8>, keyframe: bool },
+    /// The video that follows comes from a newly opened capture or encoder and
+    /// has this size; or it could not be opened (what ran before goes on).
+    Opened(Result<(u32, u32), String>),
+    /// One H.264 access unit, Annex-B, and when its picture was captured.
+    Video { data: Vec<u8>, keyframe: bool, taken: Instant },
     /// Interleaved 16-bit PCM, 48 kHz.
     Audio { pcm: Vec<i16> },
 }
@@ -192,6 +257,8 @@ pub struct StreamConfig {
     pub fec_percent: u32,
     /// Bitrate limit (kbit/s).
     pub bitrate_kbps: u32,
+    /// How the box is connected.
+    pub link: BoxLink,
     /// Follow the network between `min_bitrate_kbps` and `bitrate_kbps` (Steam's
     /// dynamic bitrate); otherwise the bitrate stays at `bitrate_kbps`.
     pub adaptive_bitrate: bool,
@@ -239,6 +306,8 @@ pub trait AudioEncoder: Send {
 /// and 2 s passed since the last change.
 struct DynamicBitrate {
     enabled: bool,
+    /// The lowest bitrate asked for; `min` is never above `max`.
+    floor: f32,
     min: f32,
     max: f32,
     link: f32,
@@ -257,6 +326,7 @@ impl DynamicBitrate {
         let now = Instant::now();
         Self {
             enabled,
+            floor: min_kbps as f32 / 1000.0,
             min: (min_kbps.min(max_kbps)) as f32 / 1000.0,
             max,
             link: max,
@@ -272,12 +342,12 @@ impl DynamicBitrate {
 
     /// A new session: start over from the limit.
     fn reset(&mut self) {
-        *self = Self::new((self.max * 1000.0) as u32, (self.min * 1000.0) as u32, self.enabled);
+        *self = Self::new((self.max * 1000.0) as u32, (self.floor * 1000.0) as u32, self.enabled);
     }
 
     fn set_limit(&mut self, max_kbps: u32) {
         self.max = max_kbps as f32 / 1000.0;
-        self.min = self.min.min(self.max);
+        self.min = self.floor.min(self.max);
         self.link = self.link.clamp(self.min, self.max);
         self.long_term = self.long_term.clamp(self.min, self.max);
     }
@@ -393,6 +463,9 @@ struct Session {
     lost_seen: std::collections::HashSet<u16>,
     /// Parity added to every video frame, in percent of its data packets.
     fec_percent: u32,
+    /// The size last announced to the box.
+    announced: Option<(u32, u32)>,
+    last_loss: Option<Instant>,
     /// Times the box reported a picture it could not rebuild.
     frames_lost: u64,
 }
@@ -431,6 +504,10 @@ pub async fn run(
     }
     info!(codec = if cfg.opus_audio { "opus" } else { "raw PCM" }, "audio codec offered");
     let sock = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, STREAM_PORT))).await?;
+    let s = socket2::SockRef::from(&sock);
+    if let Err(e) = s.set_send_buffer_size(SOCKET_BUFFER).and(s.set_recv_buffer_size(SOCKET_BUFFER)) {
+        debug!("socket buffers stay as they are: {e}");
+    }
     info!("stream server listening on UDP {STREAM_PORT}");
     let mut offer: Option<SessionOffer> = None;
     let mut session: Option<Session> = None;
@@ -438,12 +515,14 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     // The encoder in use, to fall back to when a switch fails.
     let mut encoder = status.lock().unwrap().encoder.clone();
+    // An encoder switch whose outcome is not known yet: the previous encoder,
+    // and who waits for the answer.
+    let mut switching: Option<(String, Reply)> = None;
     let mut rate = DynamicBitrate::new(cfg.bitrate_kbps, cfg.min_bitrate_kbps, cfg.adaptive_bitrate);
     let mut pace = tokio::time::interval(Duration::from_millis(1));
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut paced: std::collections::VecDeque<Vec<u8>> = Default::default();
-    let mut budget = 0.0f64;
-    let mut last_pace = Instant::now();
+    let mut queue = SendQueue::new();
+    let mut report = Report::default();
     let mut buf = vec![0u8; 65536];
 
     loop {
@@ -459,10 +538,6 @@ pub async fn run(
                     continue;
                 };
                 if h.ptype == ptype::CONNECT {
-                    let Some(o) = offer.as_ref().filter(|o| o.box_ip == from.ip()) else {
-                        warn!(%from, "connect from a box we did not offer a session to");
-                        continue;
-                    };
                     if session.as_ref().is_some_and(|s| s.addr == from && s.link.remote_id == h.src) {
                         // Retransmitted Connect: answer again.
                         let s = session.as_mut().unwrap();
@@ -471,9 +546,17 @@ pub async fn run(
                         let _ = sock.send_to(&pkt, from).await;
                         continue;
                     }
+                    let Some(o) = offer.as_ref().filter(|o| o.box_ip == from.ip()) else {
+                        warn!(%from, "connect from a box we did not offer a session to");
+                        continue;
+                    };
                     if session.is_some() {
                         media.stop();
                     }
+                    // Nothing of an earlier session may get into this one.
+                    while media_rx.try_recv().is_ok() {}
+                    queue.clear();
+                    report = Report::default();
                     let local_id = loop { let id: u8 = rand::random(); if id != 0 { break id } };
                     let mut s = Session {
                         hid: Default::default(),
@@ -499,6 +582,8 @@ pub async fn run(
                         video_lost: 0,
                         lost_seen: Default::default(),
                         fec_percent: cfg.fec_percent,
+                        announced: None,
+                        last_loss: None,
                         frames_lost: 0,
                     };
                     rate.reset();
@@ -533,7 +618,13 @@ pub async fn run(
                 };
                 s.last_heard = Instant::now();
                 s.link.note_remote_timestamp(h.timestamp);
+                let was = s.phase;
                 let out = s.on_packet(h, body, &cfg, &input, media.as_mut(), &media_tx);
+                if was == Phase::Handshake && s.phase != Phase::Handshake {
+                    // The offer's key is used up: a second connection with it could
+                    // only be someone replaying recorded packets.
+                    offer = None;
+                }
                 if h.channel == CHANNEL_VIDEO && h.ptype == ptype::UNRELIABLE && body.first() == Some(&2) {
                     debug!(body = %crate::store::to_hex(&body[..body.len().min(32)]), "data lost");
                     if s.on_data_lost(media.as_mut(), &mut rate) {
@@ -554,78 +645,41 @@ pub async fn run(
                 }
                 Command::SetDisplay(index) => {
                     info!(index, "display changed");
-                    rate.capture_changed = Instant::now();
-                    if let Some((w, h)) = media.set_display(index)
-                        && let Some(s) = session.as_mut().filter(|s| s.phase == Phase::Streaming)
-                    {
-                        for p in s.start_video(w, h) { let _ = sock.send_to(&p, s.addr).await; }
-                        if let Some(ss) = status.lock().unwrap().session.as_mut() {
-                            (ss.width, ss.height) = (w, h);
-                        }
-                    }
+                    media.set_display(index);
                 }
                 Command::SetCapture(c) => {
                     info!(window = ?c.window, height = c.height, fill = c.fill, "capture changed");
-                    rate.capture_changed = Instant::now();
-                    if let Some((w, h)) = media.set_capture(&c)
-                        && let Some(s) = session.as_mut().filter(|s| s.phase == Phase::Streaming)
-                    {
-                        for p in s.start_video(w, h) { let _ = sock.send_to(&p, s.addr).await; }
-                        if let Some(ss) = status.lock().unwrap().session.as_mut() {
-                            (ss.width, ss.height) = (w, h);
-                        }
-                    }
+                    media.set_capture(&c);
                 }
-                Command::SetEncoder(name, reply) => {
-                    let previous = std::mem::replace(&mut encoder, name.clone());
-                    let result = match media.set_encoder(&name) {
-                        Ok(size) => {
-                            info!(encoder = %name, "encoder changed");
-                            Ok(size)
-                        }
-                        Err(e) => {
-                            // The new one does not open (e.g. VA-API without a VA
-                            // driver): bring the previous one back, or the box gets
-                            // no video and drops the stream.
-                            warn!(encoder = %name, "cannot switch encoder: {e}");
-                            encoder = previous;
-                            status.lock().unwrap().encoder = encoder.clone();
-                            match media.set_encoder(&encoder) {
-                                Ok(size) => {
-                                    info!(encoder = %encoder, "kept the previous encoder");
-                                    reply.send(Err(format!("{name}: {e}")));
-                                    Err(size)
-                                }
-                                Err(e2) => {
-                                    warn!(encoder = %encoder, "the previous encoder does not open either: {e2}");
-                                    reply.send(Err(format!("{name}: {e}")));
-                                    Err(None)
-                                }
+                Command::SetEncoder(name, reply) => match media.set_encoder(&name) {
+                    Ok(wait) => {
+                        info!(encoder = %name, "encoder chosen");
+                        // Overtaking a switch still under way: that one's previous
+                        // encoder is the one to go back to.
+                        let running = std::mem::replace(&mut encoder, name);
+                        let previous = match switching.take() {
+                            Some((p, r)) => {
+                                r.send(Err("another encoder was chosen meanwhile".into()));
+                                p
                             }
-                        }
-                    };
-                    if result.is_ok() {
-                        reply.send(Ok(()));
-                    }
-                    let size = result.unwrap_or_else(|s| s);
-                    rate.capture_changed = Instant::now();
-                    if let Some((w, h)) = size
-                        && let Some(s) = session.as_mut().filter(|s| s.phase == Phase::Streaming)
-                    {
-                        for p in s.start_video(w, h) { let _ = sock.send_to(&p, s.addr).await; }
-                        if let Some(ss) = status.lock().unwrap().session.as_mut() {
-                            (ss.width, ss.height) = (w, h);
+                            None => running,
+                        };
+                        if wait {
+                            switching = Some((previous, reply));
+                        } else {
+                            reply.send(Ok(()));
                         }
                     }
+                    Err(e) => reply.send(Err(e)),
+                },
+                Command::SetLink(link, kbps) => {
+                    info!(link = link.name(), kbps, "the box's connection changed");
+                    cfg.link = link;
+                    set_limit(kbps, &mut rate, media.as_mut(), &status);
                 }
                 Command::SetBitrate(kbps) => {
                     info!(kbps, "bitrate limit changed");
-                    rate.set_limit(kbps);
-                    let now = if rate.enabled { rate.target_kbps() } else { kbps };
-                    rate.applied = now;
-                    rate.last_apply = Instant::now();
-                    media.set_bitrate(now);
-                    status.lock().unwrap().bitrate_kbps = now;
+                    set_limit(kbps, &mut rate, media.as_mut(), &status);
                 }
                 Command::Disconnect => {
                     if let Some(s) = session.take() {
@@ -636,30 +690,57 @@ pub async fn run(
                 }
             },
             Some(frame) = media_rx.recv() => {
-                if let Some(s) = session.as_mut().filter(|s| s.phase == Phase::Streaming) {
+                if let MediaFrame::Opened(result) = frame {
+                    rate.capture_changed = Instant::now();
+                    match result {
+                        Ok(size) => {
+                            if let Some((_, reply)) = switching.take() {
+                                reply.send(Ok(()));
+                            }
+                            // The first capture was announced when the stream began.
+                            if let Some(s) = session.as_mut().filter(|s| s.phase == Phase::Streaming)
+                                && !(s.frames_sent == 0 && s.announced == Some(size))
+                            {
+                                for p in s.start_video(size.0, size.1) { let _ = sock.send_to(&p, s.addr).await; }
+                            }
+                            if let Some(ss) = status.lock().unwrap().session.as_mut() {
+                                (ss.width, ss.height) = size;
+                            }
+                        }
+                        Err(e) => {
+                            media.change_failed();
+                            if let Some((previous, reply)) = switching.take() {
+                                warn!(%encoder, "cannot switch the encoder, keeping {previous}: {e}");
+                                encoder = previous;
+                                status.lock().unwrap().encoder = encoder.clone();
+                                reply.send(Err(e));
+                            }
+                        }
+                    }
+                } else if let Some(s) = session.as_mut().filter(|s| s.phase == Phase::Streaming) {
+                    // Sound and picture leave in the order they were made, like Steam's.
+                    report.on_frame(&frame);
+                    let video = matches!(frame, MediaFrame::Video { .. });
                     if let MediaFrame::Video { data, .. } = &frame {
                         rate.on_frame(data.len());
                     }
-                    paced.extend(s.on_media(frame));
+                    let addr = s.addr;
+                    let packets = s.on_media(frame);
+                    queue.push(packets);
+                    queue.send(&sock, addr, cfg.link).await;
+                    report.most_waiting = report.most_waiting.max(queue.bytes);
+                    if video && queue.bytes as f64 > cfg.link.pace_bytes_per_sec() * MAX_BACKLOG.as_secs_f64() {
+                        warn!(bytes = queue.bytes, "too much video waiting, starting again with a keyframe");
+                        queue.clear();
+                        s.waiting_for_keyframe = true;
+                        media.request_keyframe();
+                    }
                 }
             }
-            _ = pace.tick(), if !paced.is_empty() => {
-                let now = Instant::now();
-                budget = (budget + PACE_BYTES_PER_SEC * now.duration_since(last_pace).as_secs_f64())
-                    .min(PACE_BYTES_PER_SEC * 0.002);
-                last_pace = now;
+            _ = pace.tick(), if !queue.is_empty() => {
                 match session.as_ref() {
-                    Some(s) => {
-                        while let Some(p) = paced.front() {
-                            if budget < p.len() as f64 {
-                                break;
-                            }
-                            budget -= p.len() as f64;
-                            let p = paced.pop_front().unwrap();
-                            let _ = sock.send_to(&p, s.addr).await;
-                        }
-                    }
-                    None => paced.clear(),
+                    Some(s) => queue.send(&sock, s.addr, cfg.link).await,
+                    None => queue.clear(),
                 }
             }
             _ = tick.tick() => {
@@ -686,6 +767,9 @@ pub async fn run(
                     status.lock().unwrap().bitrate_kbps = kbps;
                 }
                 if let Some(s) = session.as_mut() {
+                    if s.phase == Phase::Streaming {
+                        report.minute(s.frames_lost, rate.applied);
+                    }
                     if s.last_heard.elapsed() > IDLE_TIMEOUT {
                         warn!("box went silent, ending session");
                         media.stop();
@@ -698,6 +782,135 @@ pub async fn run(
             }
         }
     }
+}
+
+/// Media packets on their way out. Usually they leave at once (see `BURST_BYTES`).
+struct SendQueue {
+    packets: std::collections::VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// How much may leave now, in bytes; grows with time up to `BURST_BYTES`.
+    budget: f64,
+    last: Instant,
+}
+
+impl SendQueue {
+    fn new() -> Self {
+        Self { packets: Default::default(), bytes: 0, budget: BURST_BYTES, last: Instant::now() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.packets.clear();
+        self.bytes = 0;
+    }
+
+    fn push(&mut self, packets: Vec<Vec<u8>>) {
+        self.bytes += packets.iter().map(Vec::len).sum::<usize>();
+        self.packets.extend(packets);
+    }
+
+    /// The next packet that may leave at `now`.
+    fn next(&mut self, now: Instant, link: BoxLink) -> Option<Vec<u8>> {
+        let grown = link.pace_bytes_per_sec() * now.duration_since(self.last).as_secs_f64();
+        self.budget = (self.budget + grown).min(BURST_BYTES);
+        self.last = now;
+        if self.budget < self.packets.front()?.len() as f64 {
+            return None;
+        }
+        let p = self.packets.pop_front()?;
+        self.budget -= p.len() as f64;
+        self.bytes -= p.len();
+        Some(p)
+    }
+
+    async fn send(&mut self, sock: &UdpSocket, to: SocketAddr, link: BoxLink) {
+        while let Some(p) = self.next(Instant::now(), link) {
+            let _ = sock.send_to(&p, to).await;
+        }
+    }
+}
+
+/// What to look at when the stream hitches: one line in the log per minute.
+struct Report {
+    since: Instant,
+    pictures: u32,
+    sounds: u32,
+    last_picture: Option<Instant>,
+    last_sound: Option<Instant>,
+    /// Longest time between two pictures / two sound packets.
+    picture_gap: Duration,
+    sound_gap: Duration,
+    /// Longest time from capturing a picture until it was encoded.
+    making: Duration,
+    /// Most bytes that had to wait after a picture was sent.
+    most_waiting: usize,
+    lost_before: u64,
+}
+
+impl Default for Report {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+            pictures: 0,
+            sounds: 0,
+            last_picture: None,
+            last_sound: None,
+            picture_gap: Duration::ZERO,
+            sound_gap: Duration::ZERO,
+            making: Duration::ZERO,
+            most_waiting: 0,
+            lost_before: 0,
+        }
+    }
+}
+
+impl Report {
+    fn on_frame(&mut self, f: &MediaFrame) {
+        if let MediaFrame::Video { taken, .. } = f {
+            self.making = self.making.max(taken.elapsed());
+        }
+        let (count, last, gap) = match f {
+            MediaFrame::Video { .. } => (&mut self.pictures, &mut self.last_picture, &mut self.picture_gap),
+            MediaFrame::Audio { .. } => (&mut self.sounds, &mut self.last_sound, &mut self.sound_gap),
+            MediaFrame::Opened(_) => return,
+        };
+        let now = Instant::now();
+        *count += 1;
+        if let Some(t) = last.replace(now) {
+            *gap = (*gap).max(now - t);
+        }
+    }
+
+    fn minute(&mut self, lost: u64, kbps: u32) {
+        if self.since.elapsed() < Duration::from_secs(60) {
+            return;
+        }
+        info!(
+            pictures = self.pictures,
+            lost = lost - self.lost_before,
+            sounds = self.sounds,
+            longest_picture_gap = ?self.picture_gap,
+            longest_sound_gap = ?self.sound_gap,
+            longest_encoding = ?self.making,
+            most_waiting = self.most_waiting,
+            kbps,
+            "last minute"
+        );
+        *self = Self { lost_before: lost, last_picture: self.last_picture, last_sound: self.last_sound, ..Self::default() };
+    }
+}
+
+/// Change the bitrate limit, also of a running stream.
+fn set_limit(kbps: u32, rate: &mut DynamicBitrate, media: &mut dyn MediaSource, status: &crate::status::SharedStatus) {
+    rate.set_limit(kbps);
+    let now = if rate.enabled { rate.target_kbps() } else { kbps };
+    rate.applied = now;
+    rate.last_apply = Instant::now();
+    media.set_bitrate(now);
+    status.lock().unwrap().bitrate_kbps = now;
 }
 
 impl Drop for Session {
@@ -806,10 +1019,15 @@ impl Session {
             return None;
         }
         let seq = u64::from_le_bytes(plain[..8].try_into().unwrap());
+        if seq < self.rx_seq {
+            // Delivery is in order, so an old number is a recorded message sent again.
+            warn!(seq, expected = self.rx_seq, "repeated control message refused");
+            return None;
+        }
         if seq != self.rx_seq {
             warn!(seq, expected = self.rx_seq, "control message out of sequence");
         }
-        self.rx_seq = seq + 1;
+        self.rx_seq = seq.saturating_add(1);
         Some(plain[8..].to_vec())
     }
 
@@ -840,6 +1058,8 @@ impl Session {
                 let m = ServerHello { info: HelloInfo { mtu: Some(MTU as i32) } };
                 self.control(ctrl::SERVER_HANDSHAKE, &m)
             }
+            // Sent in the clear, so only its first success counts.
+            ctrl::AUTH_REQUEST if self.phase != Phase::Handshake => Vec::new(),
             ctrl::AUTH_REQUEST => {
                 let req = AuthRequest::decode(body).unwrap_or_default();
                 let ok = req.proof.as_deref() == Some(&crypto::hmac_sha256(&self.key, AUTH_MESSAGE)[..]);
@@ -929,9 +1149,9 @@ impl Session {
             ctrl::KEEP_ALIVE => Vec::new(),
             ctrl::START_NETWORK_TEST => {
                 let m = NetworkTestMsg::decode(body).unwrap_or_default();
-                let frames = m.frames.unwrap_or(0);
-                let fps = m.fps.unwrap_or(60).max(1);
-                let kbps = if m.bandwidth == Some(true) { m.burst_kbps.or(m.kbps) } else { m.kbps };
+                let frames = m.frames.unwrap_or(0).min(20_000);
+                let fps = m.fps.unwrap_or(60).clamp(1, 240);
+                let kbps = if m.bandwidth == Some(true) { m.burst_kbps.or(m.kbps) } else { m.kbps }.map(|k| k.min(200_000));
                 let bytes = (kbps.unwrap_or(10_000) as usize * 1000 / 8 / fps as usize).max(64);
                 info!(frames, fps, ?m.kbps, ?m.burst_kbps, ?m.bandwidth, bytes, "network test requested");
                 self.test = Some(NetworkTest {
@@ -987,6 +1207,7 @@ impl Session {
     fn on_data_lost(&mut self, media: &mut dyn MediaSource, rate: &mut DynamicBitrate) -> bool {
         self.frames_lost += 1;
         let now = Instant::now();
+        self.last_loss = Some(now);
         // The box repeats its report until the IDR arrives; one IDR per ~2 frame times.
         if self.last_keyframe_request.is_some_and(|t| now.duration_since(t) < Duration::from_millis(150)) {
             return false;
@@ -1006,9 +1227,16 @@ impl Session {
         changed
     }
 
+    /// Parity for the next picture: twice as much for a while after a loss.
+    fn fec_now(&self) -> u32 {
+        let boost = self.last_loss.is_some_and(|t| t.elapsed() < FEC_BOOST_TIME);
+        if boost { self.fec_percent.max((self.fec_percent * 2).min(20)) } else { self.fec_percent }
+    }
+
     /// (Re)announce the video stream; the box restarts its decoder and waits for a keyframe.
     fn start_video(&mut self, width: u32, height: u32) -> Vec<Vec<u8>> {
         self.waiting_for_keyframe = true;
+        self.announced = Some((width, height));
         let m = StartVideo {
             channel: CHANNEL_VIDEO as u32,
             codec: Some(wire::VIDEO_H264),
@@ -1083,7 +1311,8 @@ impl Session {
     fn on_media(&mut self, frame: MediaFrame) -> Vec<Vec<u8>> {
         let ts = self.link.clock.now();
         match frame {
-            MediaFrame::Video { data, keyframe } => {
+            MediaFrame::Opened(_) => Vec::new(), // handled by `run`
+            MediaFrame::Video { data, keyframe, taken } => {
                 if self.waiting_for_keyframe && !keyframe {
                     return Vec::new();
                 }
@@ -1092,15 +1321,16 @@ impl Session {
                 let mut head = self.video_seq.to_le_bytes().to_vec();
                 head.push(flags);
                 head.extend_from_slice(&[0, 0, 0, 0]);
-                let m = Self::data_frame(self.video_frame, ts, &head, &data);
+                // Like Steam: the time of capture, so that uneven encoding does not show.
+                let m = Self::data_frame(self.video_frame, self.link.clock.at(taken), &head, &data);
                 self.video_seq = self.video_seq.wrapping_add(1);
                 self.video_frame = self.video_frame.wrapping_add(1);
                 self.frames_sent += 1;
                 self.video_bytes += data.len() as u64;
-                if self.frames_sent == 1 || self.frames_sent % 600 == 0 {
+                if self.frames_sent == 1 {
                     info!(frames = self.frames_sent, bytes = data.len(), keyframe, "video");
                 }
-                self.link.send_fec(CHANNEL_VIDEO, &m, self.fec_percent)
+                self.link.send_fec(CHANNEL_VIDEO, &m, self.fec_now())
             }
             MediaFrame::Audio { pcm } => {
                 let bytes: Vec<u8> = match self.opus.as_mut() {
@@ -1116,5 +1346,318 @@ impl Session {
                 self.link.send_unreliable(CHANNEL_AUDIO, &m)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: [u8; 16] = [7; 16];
+
+    struct NoMedia;
+    impl MediaSource for NoMedia {
+        fn start(&mut self, _: mpsc::UnboundedSender<MediaFrame>, w: u32, h: u32) -> anyhow_like::Result<(u32, u32)> {
+            Ok((w, h))
+        }
+        fn stop(&mut self) {}
+    }
+
+    fn session() -> Session {
+        Session {
+            hid: Default::default(),
+            pad_tx: None,
+            opus: None,
+            raw_audio: false,
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            key: KEY.to_vec(),
+            link: Link::new(1, 2, MTU),
+            phase: Phase::Handshake,
+            tx_seq: 0,
+            rx_seq: 0,
+            last_heard: Instant::now(),
+            config: None,
+            video_seq: 0,
+            video_frame: 0,
+            audio_frame: 0,
+            waiting_for_keyframe: true,
+            frames_sent: 0,
+            video_bytes: 0,
+            test: None,
+            last_keyframe_request: None,
+            video_lost: 0,
+            lost_seen: Default::default(),
+            fec_percent: 0,
+            announced: None,
+            last_loss: None,
+            frames_lost: 0,
+        }
+    }
+
+    fn cfg() -> StreamConfig {
+        StreamConfig {
+            width: 1920,
+            height: 1080,
+            audio_channels: 2,
+            fec_percent: 0,
+            bitrate_kbps: 10_000,
+            link: BoxLink::Wifi,
+            adaptive_bitrate: false,
+            min_bitrate_kbps: 7500,
+            opus_audio: false,
+        }
+    }
+
+    fn sealed(seq: u64, body: &[u8]) -> Vec<u8> {
+        let mut plain = seq.to_le_bytes().to_vec();
+        plain.extend_from_slice(body);
+        let mac = crypto::hmac_md5(&KEY, &plain);
+        let mut out = mac.to_vec();
+        out.extend(crypto::encrypt_with_iv(&KEY, &mac, &plain).unwrap());
+        out
+    }
+
+    #[test]
+    fn recorded_control_messages_are_refused() {
+        let mut s = session();
+        let (first, second) = (sealed(0, b"a"), sealed(1, b"b"));
+        assert_eq!(s.decrypt(&first).as_deref(), Some(&b"a"[..]));
+        assert_eq!(s.decrypt(&second).as_deref(), Some(&b"b"[..]));
+        assert_eq!(s.decrypt(&first), None);
+        assert_eq!(s.decrypt(&second), None);
+        // A gap is fine.
+        assert_eq!(s.decrypt(&sealed(5, b"c")).as_deref(), Some(&b"c"[..]));
+    }
+
+    #[test]
+    fn every_bitrate_fits_its_connection() {
+        for l in [BoxLink::Wifi, BoxLink::Cable] {
+            let mut s = session();
+            s.fec_percent = 10;
+            s.waiting_for_keyframe = false;
+            s.last_loss = Some(Instant::now()); // the most parity
+            // One second of 60 pictures at the highest bitrate, with headers and parity.
+            let data = vec![1u8; l.max_kbps() as usize * 1000 / 8 / 60];
+            let sent: usize = (0..60)
+                .flat_map(|_| s.on_media(MediaFrame::Video { data: data.clone(), keyframe: false, taken: Instant::now() }))
+                .map(|p| p.len())
+                .sum();
+            assert!((sent as f64) < l.pace_bytes_per_sec() * 0.9, "{l:?}: {sent} bytes");
+            assert!(l.default_kbps() <= l.max_kbps());
+        }
+    }
+
+    #[test]
+    fn a_usual_picture_leaves_at_once_and_a_huge_one_is_spread() {
+        let mut q = SendQueue::new();
+        let t = q.last;
+        let now = |q: &mut SendQueue, ms: u64| std::iter::from_fn(|| q.next(t + Duration::from_millis(ms), BoxLink::Wifi)).count();
+        // Every picture at 10 Mbit/s with 20 % parity: gone before the next one.
+        for i in 0..100 {
+            q.push(vec![vec![0; 1337]; 20]);
+            assert_eq!(now(&mut q, i * 16), 20, "picture {i}");
+        }
+        q.push(vec![vec![0; 1337]; 150]);
+        let first = now(&mut q, 1700);
+        assert!((45..=49).contains(&first), "{first}");
+        assert!((7..=9).contains(&now(&mut q, 1701)));
+        for ms in 1702..1730 {
+            now(&mut q, ms);
+        }
+        assert!(q.is_empty() && q.bytes == 0);
+    }
+
+    #[test]
+    fn the_floor_survives_a_lower_limit() {
+        let mut r = DynamicBitrate::new(10_000, 7500, true);
+        r.set_limit(5000);
+        assert_eq!((r.min, r.max), (5.0, 5.0));
+        r.set_limit(10_000);
+        assert_eq!((r.min, r.max), (7.5, 10.0));
+    }
+
+    #[test]
+    fn authentication_counts_once() {
+        let (input, _i) = mpsc::unbounded_channel();
+        let (tx, _m) = mpsc::unbounded_channel();
+        let mut s = session();
+        let msg = |proof: Vec<u8>| {
+            let mut m = vec![ctrl::AUTH_REQUEST];
+            m.extend(AuthRequest { proof: Some(proof), ..Default::default() }.encode_to_vec());
+            m
+        };
+        s.on_control(&msg(vec![0; 32]), &cfg(), &input, &mut NoMedia, &tx);
+        assert_eq!(s.phase, Phase::Handshake);
+        let good = msg(crypto::hmac_sha256(&KEY, AUTH_MESSAGE).to_vec());
+        assert!(!s.on_control(&good, &cfg(), &input, &mut NoMedia, &tx).is_empty());
+        assert_eq!(s.phase, Phase::Authenticated);
+        s.phase = Phase::Streaming;
+        assert!(s.on_control(&good, &cfg(), &input, &mut NoMedia, &tx).is_empty());
+        assert_eq!(s.phase, Phase::Streaming);
+    }
+
+    /// Hands the test the way frames get into the stream.
+    struct FakeMedia(mpsc::UnboundedSender<mpsc::UnboundedSender<MediaFrame>>);
+    impl MediaSource for FakeMedia {
+        fn start(&mut self, tx: mpsc::UnboundedSender<MediaFrame>, w: u32, h: u32) -> anyhow_like::Result<(u32, u32)> {
+            let _ = self.0.send(tx);
+            Ok((w, h))
+        }
+        fn stop(&mut self) {}
+        fn set_encoder(&mut self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    /// The box's side of a session.
+    struct FakeBox {
+        sock: UdpSocket,
+        link: Link,
+        rx: crate::transport::RxChannel,
+        seq: u64,
+    }
+
+    impl FakeBox {
+        async fn new() -> Self {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sock.connect(("127.0.0.1", STREAM_PORT)).await.unwrap();
+            Self { sock, link: Link::new(9, 0, MTU), rx: Default::default(), seq: 0 }
+        }
+        async fn recv(&self) -> Option<(Header, Vec<u8>)> {
+            let mut buf = vec![0; 2048];
+            let n = tokio::time::timeout(Duration::from_millis(500), self.sock.recv(&mut buf)).await.ok()?.ok()?;
+            Header::parse(&buf[..n]).map(|(h, b)| (h, b.to_vec()))
+        }
+        async fn connect(&mut self) -> bool {
+            let h = Header { ptype: ptype::CONNECT, crc: true, retransmit: 0, src: 9, dst: 0, channel: 0, frag: 0, packet_id: 0, timestamp: 1 };
+            let magic = crate::transport::crc32c(b"Connect").to_le_bytes();
+            self.sock.send(&crate::transport::build(&h, &magic)).await.unwrap();
+            match self.recv().await {
+                Some((h, _)) if h.ptype == ptype::CONNECT_ACK => {
+                    self.link.remote_id = h.src;
+                    true
+                }
+                _ => false,
+            }
+        }
+        async fn send(&mut self, t: u8, body: &[u8]) {
+            let mut m = vec![t];
+            if is_plaintext(t) {
+                m.extend_from_slice(body);
+            } else {
+                m.extend(sealed(self.seq, body));
+                self.seq += 1;
+            }
+            for p in self.link.send_reliable(CHANNEL_CONTROL, &m) {
+                self.sock.send(&p).await.unwrap();
+            }
+        }
+        /// Packets until a control message of this type arrives.
+        async fn wait_for(&mut self, t: u8) -> Vec<(Header, Vec<u8>)> {
+            let mut other = Vec::new();
+            for _ in 0..500 {
+                let (h, body) = self.recv().await.unwrap_or_else(|| panic!("no message {t}"));
+                if h.channel == CHANNEL_CONTROL && matches!(h.ptype, ptype::RELIABLE | ptype::RELIABLE_FRAG) {
+                    self.sock.send(&self.link.ack(h.channel, h.packet_id)).await.unwrap();
+                    if self.rx.push(h, &body).iter().any(|m| m[0] == t) {
+                        return other;
+                    }
+                } else {
+                    other.push((h, body));
+                }
+            }
+            panic!("no message {t}");
+        }
+    }
+
+    /// A whole session over real sockets: handshake, pictures, sound, an
+    /// encoder change, and strangers that must not get in.
+    #[tokio::test]
+    async fn a_box_streams_and_strangers_do_not() {
+        // `run` stays on one thread (the sound encoder is not `Sync`).
+        tokio::task::LocalSet::new().run_until(whole_session()).await;
+    }
+
+    async fn whole_session() {
+        if std::net::UdpSocket::bind(("0.0.0.0", STREAM_PORT)).is_err() {
+            eprintln!("SKIPPED: UDP {STREAM_PORT} is in use (is the host running?)");
+            return;
+        }
+        let (offers, offers_rx) = mpsc::unbounded_channel();
+        let (commands, commands_rx) = mpsc::unbounded_channel();
+        let (input, _input_rx) = mpsc::unbounded_channel();
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let status = crate::status::SharedStatus::default();
+        let config = StreamConfig { fec_percent: 20, ..cfg() };
+        let host = tokio::task::spawn_local(run(offers_rx, Box::new(FakeMedia(started)), config, input, commands_rx, status.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut b = FakeBox::new().await;
+        assert!(!b.connect().await, "connected without an offer");
+        offers
+            .send(SessionOffer {
+                device_id: 1,
+                device_name: "Test".into(),
+                box_ip: Ipv4Addr::LOCALHOST.into(),
+                session_key: KEY.to_vec(),
+                request: Default::default(),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(b.connect().await);
+        b.send(ctrl::CLIENT_HANDSHAKE, &[]).await;
+        b.wait_for(ctrl::SERVER_HANDSHAKE).await;
+        let proof = crypto::hmac_sha256(&KEY, AUTH_MESSAGE).to_vec();
+        b.send(ctrl::AUTH_REQUEST, &AuthRequest { proof: Some(proof), ..Default::default() }.encode_to_vec()).await;
+        b.wait_for(ctrl::NEGOTIATION_INIT).await;
+
+        // The key is used up: nobody else can start a session with it, but the
+        // box itself may repeat its Connect.
+        assert!(!FakeBox::new().await.connect().await, "a second connection with a used offer");
+        assert!(b.connect().await);
+
+        let config = Config { audio_codec: Some(wire::AUDIO_RAW), ..Default::default() };
+        b.send(ctrl::NEGOTIATION_SET_CONFIG, &ConfigMsg { config, ..Default::default() }.encode_to_vec()).await;
+        b.wait_for(ctrl::NEGOTIATION_SET_CONFIG).await;
+        b.send(ctrl::NEGOTIATION_COMPLETE, &[]).await;
+        b.wait_for(ctrl::HIDE_CURSOR).await;
+        let media = starts.recv().await.unwrap();
+
+        // An acknowledgement for a channel that does not exist.
+        b.sock.send(&b.link.ack(200, 5)).await.unwrap();
+
+        // A big picture, then sound.
+        media.send(MediaFrame::Opened(Ok((1920, 1080)))).unwrap();
+        media.send(MediaFrame::Video { data: vec![1; 100_000], keyframe: true, taken: Instant::now() }).unwrap();
+        media.send(MediaFrame::Audio { pcm: vec![0; 960] }).unwrap();
+        let (mut video, mut sound) = (0, false);
+        while let Some((h, _)) = b.recv().await {
+            match h.channel {
+                CHANNEL_VIDEO => video += 1,
+                CHANNEL_AUDIO => sound = true,
+                _ => {}
+            }
+            if video >= 80 && sound {
+                break;
+            }
+        }
+        assert!(sound && video >= 80, "{video} packets, sound: {sound}");
+
+        // Another encoder: announced again; a failed one is reported and undone.
+        status.lock().unwrap().encoder = "one".into();
+        let (reply, answer) = Reply::new();
+        commands.send(Command::SetEncoder("two".into(), reply)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        media.send(MediaFrame::Opened(Ok((1280, 720)))).unwrap();
+        b.wait_for(ctrl::START_VIDEO_DATA).await;
+        assert_eq!(answer.await.unwrap(), Ok(()));
+        let (reply, answer) = Reply::new();
+        commands.send(Command::SetEncoder("three".into(), reply)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        media.send(MediaFrame::Opened(Err("no such card".into()))).unwrap();
+        assert!(answer.await.unwrap().is_err());
+        assert_eq!(status.lock().unwrap().encoder, "two");
+        assert!(!host.is_finished());
+        host.abort();
     }
 }

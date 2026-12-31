@@ -59,6 +59,49 @@ fn coef(r: usize, c: usize, m: usize) -> u8 {
     inv(((c + m) ^ r) as u8)
 }
 
+/// `p ^= k * d`, byte by byte in the field: the products of a byte's low and
+/// high half are looked up and added.
+fn mul_add(p: &mut [u8], d: &[u8], k: u8) {
+    let lo: [u8; 16] = std::array::from_fn(|i| mul(k, i as u8));
+    let hi: [u8; 16] = std::array::from_fn(|i| mul(k, (i as u8) << 4));
+    let n = p.len().min(d.len());
+    let (p, d) = (&mut p[..n], &d[..n]);
+    #[allow(unused_mut)]
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was just detected.
+        done = unsafe { mul_add_avx2(p, d, &lo, &hi) };
+    }
+    for (x, &y) in p[done..].iter_mut().zip(&d[done..]) {
+        *x ^= lo[(y & 15) as usize] ^ hi[(y >> 4) as usize];
+    }
+}
+
+/// 32 bytes at a time; returns how many bytes were done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mul_add_avx2(p: &mut [u8], d: &[u8], lo: &[u8; 16], hi: &[u8; 16]) -> usize {
+    use std::arch::x86_64::*;
+    let blocks = p.len().min(d.len()) / 32;
+    // SAFETY: every load and store stays inside `blocks * 32` bytes of both
+    // slices, or inside the 16-byte tables; all are unaligned operations.
+    unsafe {
+        let lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(lo.as_ptr().cast()));
+        let hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(hi.as_ptr().cast()));
+        let low_half = _mm256_set1_epi8(15);
+        for i in 0..blocks {
+            let y = _mm256_loadu_si256(d.as_ptr().add(i * 32).cast());
+            let at = p.as_mut_ptr().add(i * 32);
+            let l = _mm256_shuffle_epi8(lo, _mm256_and_si256(y, low_half));
+            let h = _mm256_shuffle_epi8(hi, _mm256_and_si256(_mm256_srli_epi16::<4>(y), low_half));
+            let x = _mm256_loadu_si256(at.cast());
+            _mm256_storeu_si256(at.cast(), _mm256_xor_si256(x, _mm256_xor_si256(l, h)));
+        }
+    }
+    blocks * 32
+}
+
 /// Parity shards for `data` (all the same length).
 pub fn encode(data: &[Vec<u8>], m: usize) -> Vec<Vec<u8>> {
     let len = data.first().map_or(0, Vec::len);
@@ -67,11 +110,7 @@ pub fn encode(data: &[Vec<u8>], m: usize) -> Vec<Vec<u8>> {
             let mut p = vec![0u8; len];
             for (c, d) in data.iter().enumerate() {
                 let k = coef(r, c, m);
-                if k == 1 {
-                    p.iter_mut().zip(d).for_each(|(x, y)| *x ^= y);
-                } else if k != 0 {
-                    p.iter_mut().zip(d).for_each(|(x, y)| *x ^= mul(k, *y));
-                }
+                mul_add(&mut p, d, k);
             }
             p
         })
@@ -85,7 +124,7 @@ pub fn shard_size(mtu: usize, message_len: usize) -> usize {
     max.min(fit)
 }
 
-/// Split `message` into shards and add `percent`% parity. Returns
+/// Split `message` into shards and add `percent`% parity (rounded up). Returns
 /// `(shard size, data shard count, shards)`, or `None` if the block would
 /// need more than 255 shards.
 pub fn make_block(message: &[u8], mtu: usize, percent: u32) -> Option<(usize, usize, Vec<Vec<u8>>)> {
@@ -122,6 +161,17 @@ mod tests {
         assert_eq!(inv(2), 0x8e);
         for a in 1..=255u8 {
             assert_eq!(mul(a, inv(a)), 1);
+        }
+    }
+
+    #[test]
+    fn fast_multiply_matches_the_field() {
+        let d: Vec<u8> = (0..1264u32 + 7).map(|i| (i * 31 + i / 5) as u8).collect();
+        for k in 0..=255u8 {
+            let mut p: Vec<u8> = (0..d.len()).map(|i| (i * 13) as u8).collect();
+            let want: Vec<u8> = p.iter().zip(&d).map(|(x, y)| x ^ mul(k, *y)).collect();
+            mul_add(&mut p, &d, k);
+            assert_eq!(p, want, "k = {k}");
         }
     }
 

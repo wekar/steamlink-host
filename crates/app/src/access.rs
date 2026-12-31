@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use steamlink_net::crypto;
 use steamlink_net::status::unix_now;
-use steamlink_net::store::to_hex;
+use steamlink_net::store::{to_hex, write_private};
 use tracing::{info, warn};
 
 /// The cookie name before every installation had its own (still accepted).
@@ -135,12 +135,8 @@ impl Access {
 
     fn save(&self) {
         let write = || -> std::io::Result<()> {
-            if let Some(dir) = self.path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = self.path.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_vec_pretty(&File { cookie_id: Some(self.cookie_id.clone()), phones: self.phones.clone() })?)?;
-            std::fs::rename(&tmp, &self.path)
+            let file = File { cookie_id: Some(self.cookie_id.clone()), phones: self.phones.clone() };
+            write_private(&self.path, &serde_json::to_vec_pretty(&file)?)
         };
         if let Err(e) = write() {
             warn!("saving {} failed: {e}", self.path.display());

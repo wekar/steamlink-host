@@ -10,7 +10,8 @@ cd "$ROOT"
 VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 NAME="steamlink-host-$VERSION-linux-x64"
 [[ -e third_party/ffmpeg-linux/lib/libavcodec.so ]] || bash tools/fetch-ffmpeg.sh
-[[ "${1:-}" == "--skip-build" ]] || cargo build --release
+# The remapping keeps this PC's folder names (and user name) out of the binary.
+[[ "${1:-}" == "--skip-build" ]] || CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo"$'\x1f'"--remap-path-prefix=$ROOT=steamlink-host" cargo build --release
 
 # A fresh folder each time (nothing is deleted).
 OUT="dist/$NAME-$(date +%Y%m%d-%H%M%S)"
@@ -20,11 +21,13 @@ cp target/release/steamlink-host "$PKG/"
 cp -a third_party/ffmpeg-linux/lib/*.so.* "$PKG/"
 cp third_party/ffmpeg-linux/LICENSE.txt "$PKG/FFMPEG-LICENSE.txt"
 cp README.md LICENSE-MIT LICENSE-APACHE "$PKG/"
+cp crates/app/assets/icon.png "$PKG/steamlink-host.png"
 
 # Where the sources of everything in the package are (GPL: the FFmpeg build includes x264/x265).
 FFBIN=third_party/ffmpeg-linux/bin/ffmpeg
 FFVER="$(LD_LIBRARY_PATH=third_party/ffmpeg-linux/lib "$FFBIN" -hide_banner -version 2>/dev/null | head -1)"
 FFCFG="$(LD_LIBRARY_PATH=third_party/ffmpeg-linux/lib "$FFBIN" -hide_banner -version 2>/dev/null | grep '^configuration:')"
+BUILD="$(cat third_party/ffmpeg-linux/BUILD.txt 2>/dev/null || echo ffmpeg-n9.1-latest-linux64-gpl-shared-9.1.tar.xz)"
 COMMIT="$(echo "$FFVER" | sed -n 's/.*-g\([0-9a-f]\{7,\}\).*/\1/p')"
 cat > "$PKG/SOURCES.txt" <<SOURCES
 steamlink-host $VERSION - sources of this package
@@ -41,7 +44,7 @@ FFmpeg shared libraries (the *.so files; licence: GPL version 3, see FFMPEG-LICE
   FFmpeg source:  https://github.com/FFmpeg/FFmpeg/tree/$COMMIT
   Build scripts (they fetch and build every bundled library at pinned versions):
                   https://github.com/FFmpeg-Builds/FFmpeg-Builds
-  Build file:     ffmpeg-n9.1-latest-linux64-gpl-shared-9.1.tar.xz
+  Build file:     $BUILD
   $FFCFG
 
 Written offer: for three years after this release, the complete corresponding
@@ -67,6 +70,7 @@ Type=Application
 Name=steamlink-host
 Comment=PC host for Steam Link devices
 Exec="$DEST/steamlink-host"
+Icon=$DEST/steamlink-host.png
 Terminal=false
 Categories=Game;Network;
 DESKTOP

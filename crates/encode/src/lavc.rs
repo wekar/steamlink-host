@@ -7,11 +7,20 @@
 //!   when the box lost data (forced per picture, no encoder restart);
 //! - x264: superfast + zerolatency, VBV max = bitrate, half a second of buffer;
 //! - bitrate changes reconfigure the running encoder instead of restarting it.
+//!
+//! Changes while streaming do not stop the picture: another encoder or picture
+//! size opens next to the running one and takes over between two frames
+//! (`lav_prepare` + `lav_swap`); another monitor or window gets its own worker,
+//! which ends the old one when its first picture is ready. Only when Windows
+//! refuses a second capture of the same monitor is the old one ended first.
+//! All of it runs outside the stream task; the outcome arrives there as
+//! [`MediaFrame::Opened`]. A capture that breaks off is opened again.
 
 use std::ffi::{CStr, CString, c_char, c_float, c_int};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use steamlink_net::stream::{AudioOut, MediaFrame, MediaSource, anyhow_like};
 use tokio::sync::mpsc;
@@ -22,6 +31,7 @@ use crate::{Encoder, LavcTuning, VideoSettings, audio, displays, strip_nals};
 #[repr(C)]
 struct LavConfig {
     encoder: *const c_char,
+    source: *const c_char,
     graph: *const c_char,
     input_format: *const c_char,
     input_url: *const c_char,
@@ -43,6 +53,14 @@ struct LavEnc {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct LavStage {
+    _private: [u8; 0],
+}
+
+/// `lav_next`: the encoder could not be opened (the capture is fine).
+const LAV_NO_ENCODER: c_int = -100_000;
+
 unsafe extern "C" {
     fn lav_load(dir: *const c_char) -> c_int;
     fn lav_error() -> *const c_char;
@@ -58,7 +76,13 @@ unsafe extern "C" {
         keyframe: *mut c_int,
         width: *mut c_int,
         height: *mut c_int,
+        stage: *mut c_int,
     ) -> c_int;
+    fn lav_age(e: *mut LavEnc) -> i64;
+    fn lav_prepare(e: *mut LavEnc, cfg: *const LavConfig, err: *mut c_char, errlen: c_int) -> *mut LavStage;
+    fn lav_discard(s: *mut LavStage);
+    fn lav_swap(e: *mut LavEnc, s: *mut LavStage);
+    fn lav_reap(e: *mut LavEnc) -> c_int;
     fn lav_close(e: *mut LavEnc);
     fn lav_opus_open(channels: c_int, kbps: c_int, err: *mut c_char, errlen: c_int) -> *mut LavOpus;
     fn lav_opus_encode(o: *mut LavOpus, pcm: *const i16, samples: c_int, out: *mut u8, out_cap: c_int) -> c_int;
@@ -110,14 +134,16 @@ impl Drop for OpusEncoder {
 }
 
 /// Load the FFmpeg libraries: from `dir`, next to the executable, from the
-/// development copy in `third_party/ffmpeg-<os>`, or from the system path.
+/// development copy in `third_party/ffmpeg-<os>` (when the executable runs from
+/// the build's `target` folder), or from the system path.
 pub fn load(dir: Option<&Path>) -> Result<(), String> {
     let mut dirs: Vec<PathBuf> = dir.map(Path::to_path_buf).into_iter().collect();
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-        dirs.push(exe_dir);
+        let project = exe_dir.ancestors().find(|d| d.file_name().is_some_and(|n| n == "target")).and_then(Path::parent);
+        let dev = project.map(|p| p.join("third_party").join(crate::FFMPEG_DIR_NAME));
+        dirs.push(exe_dir.clone());
+        dirs.extend(dev.map(|d| d.join(if cfg!(windows) { "bin" } else { "lib" })));
     }
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party").join(crate::FFMPEG_DIR_NAME);
-    dirs.push(dev.join(if cfg!(windows) { "bin" } else { "lib" }));
     dirs.push(PathBuf::new());
     let mut last = String::new();
     for d in dirs {
@@ -157,6 +183,9 @@ fn encoder_ffmpeg_name(e: Encoder) -> &'static str {
 
 #[derive(Debug, Default)]
 struct Capture {
+    /// Windows: the capture filter.
+    source: String,
+    /// Filters between the capture and the encoder.
     graph: String,
     input_format: String,
     input_url: String,
@@ -166,16 +195,93 @@ struct Capture {
     size: (u32, u32),
 }
 
+impl Capture {
+    /// Both take their frames from the same place.
+    fn same_source(&self, o: &Self) -> bool {
+        (&self.source, &self.input_format, &self.input_url, &self.input_options)
+            == (&o.source, &o.input_format, &o.input_url, &o.input_options)
+    }
+}
+
+/// A running capture + encoder, closed when the last user lets go.
 struct Handle(*mut LavEnc);
-// The setters are atomic in C; `lav_next` runs on the worker thread only, and
-// `lav_close` after the worker has stopped.
+// The setters, `lav_prepare`, `lav_swap` and `lav_reap` may run on any thread
+// (atomics in C); `lav_next` runs on the worker thread only.
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
 
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { lav_close(self.0) };
+    }
+}
+
+/// What to capture and how to encode it.
+#[derive(Clone)]
+struct Job {
+    settings: VideoSettings,
+    tuning: LavcTuning,
+    max: (u32, u32),
+}
+
+/// One capture thread, as the others see it.
+#[derive(Clone)]
 struct Worker {
-    enc: Arc<Handle>,
     stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<()>,
+    finished: Arc<AtomicBool>,
+    /// Its pictures are the ones being streamed.
+    live: Arc<AtomicBool>,
+    handle: Arc<Mutex<Option<Arc<Handle>>>>,
+    /// When its last picture came.
+    last: Arc<Mutex<Instant>>,
+    /// What it runs now (also what it opens again after a break).
+    job: Arc<Mutex<Job>>,
+}
+
+impl Worker {
+    fn new(job: Job) -> Self {
+        Self {
+            stop: Default::default(),
+            finished: Default::default(),
+            live: Default::default(),
+            handle: Default::default(),
+            last: Arc::new(Mutex::new(Instant::now())),
+            job: Arc::new(Mutex::new(job)),
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// End it and wait until its capture is closed. A thread stuck in the
+    /// system (e.g. an unanswered sharing dialog) is left to end by itself.
+    fn retire(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let t = Instant::now();
+        while !self.finished.load(Ordering::SeqCst) {
+            // A minimized window gives no pictures: do not wait for the next one.
+            let idle = self.live.load(Ordering::SeqCst) && self.last.lock().unwrap().elapsed() > Duration::from_millis(200);
+            if idle && t.elapsed() > Duration::from_millis(100) {
+                return;
+            }
+            if t.elapsed() > Duration::from_secs(3) {
+                warn!("a capture thread does not end");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Shared by the source, its workers and the threads that prepare an encoder.
+#[derive(Default)]
+struct Shared {
+    bitrate: AtomicU32,
+    /// Counts the changes: only the newest one may take effect.
+    change: AtomicU64,
+    /// The settings of the pictures being streamed.
+    active: Mutex<Option<Job>>,
 }
 
 pub struct LavcSource {
@@ -186,48 +292,30 @@ pub struct LavcSource {
     audio_capture: Option<audio::AudioCapture>,
     tx: Option<mpsc::UnboundedSender<MediaFrame>>,
     max: (u32, u32),
-    worker: Option<Worker>,
-    /// Wayland: the portal capture feeding the encoder.
-    #[cfg(target_os = "linux")]
-    wayland: Option<crate::wayland::WaylandCapture>,
+    workers: Vec<Worker>,
+    shared: Arc<Shared>,
 }
 
-impl LavcSource {
-    pub fn new(settings: VideoSettings, tuning: LavcTuning) -> Self {
-        Self { settings, tuning, audio: true, audio_on_pc: false, audio_capture: None, tx: None, max: (1920, 1080), worker: None,
-            #[cfg(target_os = "linux")]
-            wayland: None,
-        }
-    }
-
+impl Job {
     fn encoder_name(&self) -> &'static str {
         encoder_ffmpeg_name(self.settings.encoder)
     }
 
     /// How to capture the chosen monitor, and the picture size it produces.
-    fn capture(&self) -> Capture {
+    /// `portal` (Wayland): the running portal capture's pipe and frame size.
+    fn capture(&self, portal: Option<(i32, (u32, u32))>) -> Capture {
         let s = &self.settings;
         let mut c = Capture::default();
         let mon = displays::list().into_iter().find(|d| d.index == s.display);
         if cfg!(windows) {
             return self.capture_windows(mon);
         }
-        #[cfg(target_os = "linux")]
-        let portal = self.wayland.as_ref();
-        #[cfg(not(target_os = "linux"))]
-        let portal: Option<&()> = None;
-        let (src, crop) = if let Some(_p) = portal {
+        let (src, crop) = if let Some((fd, (w, h))) = portal {
             // Wayland: BGRx frames from the portal capture's pipe, already cropped and sized.
-            #[cfg(target_os = "linux")]
-            {
-                let (w, h) = _p.size;
-                c.input_format = "rawvideo".into();
-                c.input_url = format!("pipe:{}", _p.fd());
-                c.input_options = format!("video_size={w}x{h}:pixel_format=bgr0:framerate={}", s.fps);
-                ((w, h), None)
-            }
-            #[cfg(not(target_os = "linux"))]
-            unreachable!()
+            c.input_format = "rawvideo".into();
+            c.input_url = format!("pipe:{fd}");
+            c.input_options = format!("video_size={w}x{h}:pixel_format=bgr0:framerate={}", s.fps);
+            ((w, h), None)
         } else {
             let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
             c.input_format = "x11grab".into();
@@ -276,10 +364,9 @@ impl LavcSource {
         c
     }
 
-    /// Windows: Desktop Duplication of the monitor, or of the part of it a
-    /// window covers. (Windows.Graphics.Capture could take a covered window,
-    /// but on Windows 10 it always draws a yellow border around what it
-    /// captures; `STEAMLINK_CAPTURE=wgc` uses it anyway, e.g. on Windows 11.)
+    /// Windows: Desktop Duplication for a monitor. A window is taken itself, also
+    /// while others cover it, see [`WindowBy`]. `STEAMLINK_CAPTURE=wgc` uses
+    /// Windows.Graphics.Capture for monitors too.
     /// Cropping happens in the capture; scaling, when needed, with CUDA for
     /// NVENC, else on the CPU (the D3D11 scaler cannot take Desktop
     /// Duplication frames on every GPU).
@@ -307,36 +394,55 @@ impl LavcSource {
             }
             None => (mon.clone(), mon.as_ref().map_or((0, 0, self.max.0, self.max.1), |d| (d.x, d.y, d.width, d.height))),
         };
-        let src = (rect.2 & !1, rect.3 & !1);
+        let by = s.window.filter(|&w| displays::window_rect(w).is_some()).map(window_by);
+        let itself = by.is_some_and(|b| b != WindowBy::Crop);
+        let src = match s.window.and_then(displays::window_size).filter(|_| itself) {
+            Some((w, h)) => (w.max(2) & !1, h.max(2) & !1),
+            None => (rect.2 & !1, rect.3 & !1),
+        };
         let g = crate::picture::geometry(src, s.height, s.fill, self.max);
         let tail = |scaled: bool| -> String {
             match (scaled, s.encoder) {
-                (false, Encoder::X264) => ",hwdownload,format=bgra,format=yuv420p".into(),
+                (false, Encoder::X264) => "hwdownload,format=bgra,format=yuv420p".into(),
                 (false, _) => String::new(),
                 // NVIDIA: scaled on the GPU with CUDA (the frames go through system memory
                 // once; there is no D3D11 -> CUDA mapping in FFmpeg).
-                (true, Encoder::Nvenc) => format!(",hwdownload,format=bgra,hwupload_cuda,scale_cuda={}:{}", g.size.0, g.size.1),
+                (true, Encoder::Nvenc) => format!("hwdownload,format=bgra,hwupload_cuda,scale_cuda={}:{}", g.size.0, g.size.1),
                 (true, enc) => {
                     let fmt = if enc == Encoder::X264 { "yuv420p" } else { "nv12" };
-                    format!(",hwdownload,format=bgra,scale={}:{}:flags=bicubic,format={fmt}", g.size.0, g.size.1)
+                    format!("hwdownload,format=bgra,scale={}:{}:flags=bicubic,format={fmt}", g.size.0, g.size.1)
                 }
             }
         };
-        if std::env::var("STEAMLINK_CAPTURE").as_deref() == Ok("wgc") {
-            let target = match (s.window, displays::hmonitor(s.display)) {
+        if let (Some(hwnd), Some(WindowBy::Drawing)) = (s.window, by) {
+            let (l, t, r, b) = g.crop;
+            let (w, h) = (src.0 - l - r, src.1 - t - b);
+            c.source = format!("window={hwnd}:{l}:{t}:{w}:{h}");
+            // These pictures are in system memory already.
+            c.graph = match (g.size != (w, h), s.encoder) {
+                (false, Encoder::Nvenc) => String::new(),
+                (false, Encoder::X264) => "format=yuv420p".into(),
+                (false, _) => "format=nv12".into(),
+                (true, _) => tail(true).replace("hwdownload,format=bgra,", ""),
+            };
+            c.size = g.size;
+            return c;
+        }
+        if itself || std::env::var("STEAMLINK_CAPTURE").as_deref() == Ok("wgc") {
+            let target = match (s.window.filter(|_| itself), displays::hmonitor(s.display)) {
                 (Some(hwnd), _) => format!("hwnd={hwnd}"),
                 (None, Some(hmon)) => format!("hmonitor={hmon}"),
                 (None, None) => format!("monitor_idx={}", s.display),
             };
             let (l, t, r, b) = g.crop;
-            c.graph = format!(
-                "gfxcapture={target}:width={}:height={}:resize_mode=scale:scale_mode=bicubic:max_framerate={}:capture_cursor=1\
-                 :crop_left={l}:crop_top={t}:crop_right={r}:crop_bottom={b}{}",
+            c.source = format!(
+                "gfxcapture={target}:width={}:height={}:resize_mode=scale:scale_mode=bicubic:max_framerate={}:capture_cursor=1:capture_border=1\
+                 :crop_left={l}:crop_top={t}:crop_right={r}:crop_bottom={b}",
                 g.size.0,
                 g.size.1,
                 s.fps,
-                tail(false)
             );
+            c.graph = tail(false);
             c.size = g.size;
             return c;
         }
@@ -350,79 +456,231 @@ impl LavcSource {
         } else {
             format!(":offset_x={ox}:offset_y={oy}:video_size={cw}x{ch}")
         };
-        c.graph = format!("ddagrab=output_idx={index}:framerate={}:draw_mouse=1{region}{}", s.fps, tail(g.size != (cw, ch)));
+        c.source = format!("ddagrab=output_idx={index}:framerate={}:draw_mouse=1{region}", s.fps);
+        c.graph = tail(g.size != (cw, ch));
         c.size = g.size;
         c
     }
 
-    fn stop_video(&mut self) {
-        if let Some(w) = self.worker.take() {
-            w.stop.store(true, Ordering::SeqCst);
-            let _ = w.thread.join();
-            unsafe { lav_close(w.enc.0) };
-        }
-        #[cfg(target_os = "linux")]
-        {
-            self.wayland = None;
-        }
-    }
-
-    fn start_video(&mut self) -> anyhow_like::Result<(u32, u32)> {
-        self.stop_video();
-        let tx = self.tx.clone().ok_or("not streaming")?;
-        #[cfg(target_os = "linux")]
-        if crate::wayland::wanted() {
-            let st = &self.settings;
-            self.wayland = Some(crate::wayland::WaylandCapture::start(st.fps, self.max, st.window.is_some(), st.height, st.fill)?);
-        }
-        let cap = self.capture();
-        let size = cap.size;
-        let s = &self.settings;
-        let t = &self.tuning;
-        let encoder = CString::new(self.encoder_name())?;
-        let graph_c = CString::new(cap.graph.as_str())?;
-        let input_format = CString::new(cap.input_format.as_str())?;
-        let input_url = CString::new(cap.input_url.as_str())?;
-        let input_options = CString::new(cap.input_options.as_str())?;
-        let hwdevice = CString::new(cap.hwdevice.as_str())?;
-        let hwdevice_path = CString::new(cap.hwdevice_path.as_str())?;
-        let preset = CString::new(t.preset.as_str())?;
-        let tune = CString::new(t.tune.as_str())?;
-        let cfg = LavConfig {
+    /// Call `f` with the C configuration for `cap`.
+    fn with_config<T>(&self, cap: &Capture, kbps: u32, f: impl FnOnce(&LavConfig) -> T) -> Result<T, String> {
+        let c = |s: &str| CString::new(s).map_err(|e| e.to_string());
+        let (s, t) = (&self.settings, &self.tuning);
+        let encoder = c(self.encoder_name())?;
+        let source = c(&cap.source)?;
+        let graph = c(&cap.graph)?;
+        let input_format = c(&cap.input_format)?;
+        let input_url = c(&cap.input_url)?;
+        let input_options = c(&cap.input_options)?;
+        let hwdevice = c(&cap.hwdevice)?;
+        let hwdevice_path = c(&cap.hwdevice_path)?;
+        let preset = c(&t.preset)?;
+        let tune = c(&t.tune)?;
+        Ok(f(&LavConfig {
             encoder: encoder.as_ptr(),
-            graph: graph_c.as_ptr(),
+            source: source.as_ptr(),
+            graph: graph.as_ptr(),
             input_format: input_format.as_ptr(),
             input_url: input_url.as_ptr(),
             input_options: input_options.as_ptr(),
             hwdevice: hwdevice.as_ptr(),
             hwdevice_path: hwdevice_path.as_ptr(),
             fps: s.fps as c_int,
-            bitrate_kbps: s.bitrate_kbps as c_int,
+            bitrate_kbps: kbps as c_int,
             gop: s.gop as c_int,
             vbv_frames: t.vbv_frames,
             peak_factor: t.peak_factor,
             slices: t.slices as c_int,
             preset: preset.as_ptr(),
             tune: tune.as_ptr(),
-        };
-        let mut err = [0 as c_char; 512];
-        let e = unsafe { lav_open(&cfg, err.as_mut_ptr(), err.len() as c_int) };
-        if e.is_null() {
-            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
-            return Err(msg.into());
+        }))
+    }
+
+    /// Open the capture and get its first picture.
+    fn open(&self, kbps: u32) -> Result<(Running, Picture), OpenError> {
+        loop {
+            let r = self.open_as_set(kbps);
+            // Try the next way to get at a window.
+            let window = self.settings.window.filter(|&w| cfg!(windows) && displays::window_rect(w).is_some());
+            let (Err(OpenError::Capture(e)), Some(w)) = (&r, window) else { return r };
+            let next = match window_by(w) {
+                WindowBy::Drawing => WindowBy::Wgc,
+                WindowBy::Wgc => WindowBy::Crop,
+                WindowBy::Crop => return r,
+            };
+            warn!(?next, "this window needs another way to be captured: {e}");
+            *OTHER_WAY.lock().unwrap() = Some((w, next));
         }
-        info!(encoder = self.encoder_name(), kbps = s.bitrate_kbps, capture = ?cap, ?t, "in-process capture started");
-        let enc = Arc::new(Handle(e));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let enc = enc.clone();
-            let stop = stop.clone();
-            std::thread::Builder::new()
-                .name("video-encoder".into())
-                .spawn(move || encode_loop(&enc, &stop, tx))?
+    }
+
+    fn open_as_set(&self, kbps: u32) -> Result<(Running, Picture), OpenError> {
+        #[cfg(target_os = "linux")]
+        let wayland = if crate::wayland::wanted() {
+            let s = &self.settings;
+            Some(crate::wayland::WaylandCapture::start(s.fps, self.max, s.window.is_some(), s.height, s.fill).map_err(OpenError::Capture)?)
+        } else {
+            None
         };
-        self.worker = Some(Worker { enc, stop, thread });
-        Ok(size)
+        #[cfg(target_os = "linux")]
+        let portal = wayland.as_ref().map(|w| (w.fd(), w.size));
+        #[cfg(not(target_os = "linux"))]
+        let portal = None;
+        let cap = self.capture(portal);
+        let mut err = [0 as c_char; 512];
+        let e = self.with_config(&cap, kbps, |c| unsafe { lav_open(c, err.as_mut_ptr(), err.len() as c_int) }).map_err(OpenError::Capture)?;
+        if e.is_null() {
+            return Err(OpenError::Capture(c_text(&err)));
+        }
+        let run = Running {
+            handle: Arc::new(Handle(e)),
+            #[cfg(target_os = "linux")]
+            _wayland: wayland,
+        };
+        let first = run.next()?;
+        info!(encoder = self.encoder_name(), kbps, capture = ?cap, tuning = ?self.tuning, "in-process capture started");
+        Ok((run, first))
+    }
+}
+
+/// How a window's picture is taken on Windows, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowBy {
+    /// Windows draws it into a bitmap. Leaves no trace on the PC's screen.
+    Drawing,
+    /// Windows.Graphics.Capture, for programs that stay black otherwise (some
+    /// games). Windows 10 shows a yellow border around the window on the PC.
+    Wgc,
+    /// The part of the monitor where the window is (so the capture has to
+    /// follow it, and what covers it is seen).
+    Crop,
+}
+
+/// The last window that needed something else than [`WindowBy::Drawing`].
+static OTHER_WAY: Mutex<Option<(u64, WindowBy)>> = Mutex::new(None);
+
+pub fn window_by(window: u64) -> WindowBy {
+    if let Some((_, by)) = OTHER_WAY.lock().unwrap().filter(|(w, _)| *w == window) {
+        return by;
+    }
+    match std::env::var("STEAMLINK_CAPTURE").as_deref() {
+        Ok("wgc") => WindowBy::Wgc,
+        Ok("ddagrab") => WindowBy::Crop,
+        _ => WindowBy::Drawing,
+    }
+}
+
+fn c_text(buf: &[c_char]) -> String {
+    unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+#[derive(Debug)]
+enum OpenError {
+    /// The screen could not be captured.
+    Capture(String),
+    /// The encoder does not open.
+    Encoder(String),
+}
+
+impl OpenError {
+    fn text(self) -> String {
+        match self {
+            Self::Capture(s) | Self::Encoder(s) => s,
+        }
+    }
+}
+
+struct Picture {
+    data: Vec<u8>,
+    keyframe: bool,
+    taken: Instant,
+    size: (u32, u32),
+    /// Changes when another encoder took over.
+    stage: c_int,
+}
+
+/// An open capture. Fields drop in this order: the reader before its pipe.
+struct Running {
+    handle: Arc<Handle>,
+    #[cfg(target_os = "linux")]
+    _wayland: Option<crate::wayland::WaylandCapture>,
+}
+
+impl Running {
+    fn next(&self) -> Result<Picture, OpenError> {
+        let (mut data, mut size, mut key, mut w, mut h, mut stage) = (std::ptr::null(), 0, 0, 0, 0, 0);
+        let r = unsafe { lav_next(self.handle.0, &mut data, &mut size, &mut key, &mut w, &mut h, &mut stage) };
+        if r < 0 {
+            let msg = unsafe { CStr::from_ptr(lav_last_error(self.handle.0)) }.to_string_lossy().into_owned();
+            return Err(if r == LAV_NO_ENCODER { OpenError::Encoder(msg) } else { OpenError::Capture(msg) });
+        }
+        let au = unsafe { std::slice::from_raw_parts(data, size as usize) };
+        let age = Duration::from_micros(unsafe { lav_age(self.handle.0) }.max(0) as u64);
+        let taken = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        Ok(Picture { data: strip_nals(au, &[6, 12]), keyframe: key != 0, taken, size: (w as u32, h as u32), stage })
+    }
+}
+
+impl LavcSource {
+    pub fn new(settings: VideoSettings, tuning: LavcTuning) -> Self {
+        let shared = Arc::new(Shared::default());
+        shared.bitrate.store(settings.bitrate_kbps, Ordering::SeqCst);
+        Self {
+            settings,
+            tuning,
+            audio: true,
+            audio_on_pc: false,
+            audio_capture: None,
+            tx: None,
+            max: (1920, 1080),
+            workers: Vec::new(),
+            shared,
+        }
+    }
+
+    fn stop_video(&mut self) {
+        self.shared.change.fetch_add(1, Ordering::SeqCst);
+        for w in &self.workers {
+            w.stop.store(true, Ordering::SeqCst);
+        }
+        for w in self.workers.drain(..) {
+            w.retire();
+        }
+        *self.shared.active.lock().unwrap() = None;
+    }
+
+    /// Bring the streamed picture in line with the settings, without stopping
+    /// it where possible. The outcome is sent as [`MediaFrame::Opened`].
+    fn apply(&mut self) {
+        let Some(tx) = self.tx.clone() else { return };
+        let job = Job { settings: self.settings.clone(), tuning: self.tuning.clone(), max: self.max };
+        let change = self.shared.change.fetch_add(1, Ordering::SeqCst) + 1;
+        self.workers.retain(|w| !w.finished.load(Ordering::SeqCst));
+        // Changes still being opened are overtaken by this one.
+        for w in self.workers.iter().filter(|w| !w.live.load(Ordering::SeqCst)) {
+            w.stop.store(true, Ordering::SeqCst);
+        }
+        let shared = self.shared.clone();
+        #[cfg(target_os = "linux")]
+        let portal = crate::wayland::wanted();
+        #[cfg(not(target_os = "linux"))]
+        let portal = false;
+        let live = self.workers.iter().rfind(|w| w.live.load(Ordering::SeqCst) && !w.stopping()).cloned();
+        if let Some(w) = live.filter(|_| !portal) {
+            let same = w.job.lock().unwrap().capture(None).same_source(&job.capture(None));
+            let handle = w.handle.lock().unwrap().clone();
+            if let Some(h) = handle.filter(|_| same) {
+                spawn("encoder-switch", move || swap_encoder(&w, &h, job, change, &shared, &tx));
+                return;
+            }
+        }
+        let olds = self.workers.clone();
+        let me = Worker::new(job);
+        self.workers.push(me.clone());
+        spawn("video-encoder", move || {
+            capture_thread(&me, olds, portal, &shared, &tx);
+            *me.handle.lock().unwrap() = None;
+            me.finished.store(true, Ordering::SeqCst);
+        });
     }
 
     fn restart_audio(&mut self) {
@@ -433,26 +691,128 @@ impl LavcSource {
     }
 }
 
-fn encode_loop(enc: &Handle, stop: &AtomicBool, tx: mpsc::UnboundedSender<MediaFrame>) {
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
+        warn!("no thread for {name}: {e}");
+    }
+}
+
+/// Open another encoder for the running capture and let it take over.
+fn swap_encoder(w: &Worker, h: &Arc<Handle>, job: Job, change: u64, shared: &Shared, tx: &mpsc::UnboundedSender<MediaFrame>) {
+    let t = Instant::now();
+    let mut err = [0 as c_char; 512];
+    let kbps = shared.bitrate.load(Ordering::SeqCst);
+    let stage = job.with_config(&job.capture(None), kbps, |c| unsafe { lav_prepare(h.0, c, err.as_mut_ptr(), err.len() as c_int) });
+    let stage = match stage {
+        Ok(s) if !s.is_null() => s,
+        r => {
+            if shared.change.load(Ordering::SeqCst) == change {
+                let _ = tx.send(MediaFrame::Opened(Err(r.err().unwrap_or_else(|| c_text(&err)))));
+            }
+            return;
+        }
+    };
+    {
+        // Under the lock, so an older change cannot overtake a newer one.
+        let mut current = w.job.lock().unwrap();
+        if shared.change.load(Ordering::SeqCst) != change || w.stopping() {
+            drop(current);
+            return unsafe { lav_discard(stage) };
+        }
+        info!(encoder = job.encoder_name(), ready_after = ?t.elapsed(), "encoder switched while streaming");
+        *current = job;
+        unsafe { lav_swap(h.0, stage) };
+    }
+    // Free the old encoder here, not on the thread that must deliver pictures.
+    for _ in 0..200 {
+        if unsafe { lav_reap(h.0) } != 0 || w.stopping() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Capture until told to stop: take over from `olds` with the first picture,
+/// and open the capture again when it breaks off (a changed display mode, the
+/// secure desktop, a graphics driver restart).
+fn capture_thread(me: &Worker, mut olds: Vec<Worker>, portal: bool, shared: &Shared, tx: &mpsc::UnboundedSender<MediaFrame>) {
+    let retire = |olds: &mut Vec<Worker>| olds.drain(..).for_each(|w| w.retire());
+    let mut previous = shared.active.lock().unwrap().clone();
+    // The portal hands out one session at a time.
+    if portal {
+        retire(&mut olds);
+    }
+    let mut reported = false;
     let mut frames = 0u64;
-    let mut logged_size = None;
-    while !stop.load(Ordering::SeqCst) {
-        let (mut data, mut size, mut key, mut w, mut h) = (std::ptr::null(), 0, 0, 0, 0);
-        let r = unsafe { lav_next(enc.0, &mut data, &mut size, &mut key, &mut w, &mut h) };
-        if r < 0 {
-            let msg = unsafe { CStr::from_ptr(lav_last_error(enc.0)) }.to_string_lossy().into_owned();
-            warn!(code = r, "video encoder stopped: {msg}");
+    while !me.stopping() {
+        let job = me.job.lock().unwrap().clone();
+        let (run, first) = match job.open(shared.bitrate.load(Ordering::SeqCst)) {
+            Ok(r) => r,
+            // The old capture may be what is in the way.
+            Err(OpenError::Capture(_)) if !olds.is_empty() => {
+                retire(&mut olds);
+                continue;
+            }
+            Err(e) => {
+                let e = e.text();
+                if !std::mem::replace(&mut reported, true) && !me.stopping() {
+                    warn!("could not start capture: {e}");
+                    let _ = tx.send(MediaFrame::Opened(Err(e)));
+                }
+                if !olds.is_empty() || portal {
+                    return; // the old one is still streaming (or sharing was refused)
+                }
+                match previous.take() {
+                    Some(p) => *me.job.lock().unwrap() = p,
+                    None => {
+                        // The window may be gone: take its monitor instead.
+                        me.job.lock().unwrap().settings.window = None;
+                        (0..10).take_while(|_| !me.stopping()).for_each(|_| std::thread::sleep(Duration::from_millis(100)));
+                    }
+                }
+                continue;
+            }
+        };
+        if me.stopping() {
             return;
         }
-        if logged_size != Some((w, h)) {
-            info!(width = w, height = h, "encoding");
-            logged_size = Some((w, h));
+        *me.handle.lock().unwrap() = Some(run.handle.clone());
+        // It may have changed while this one was opening.
+        unsafe { lav_set_bitrate(run.handle.0, shared.bitrate.load(Ordering::SeqCst) as c_int) };
+        retire(&mut olds);
+        me.live.store(true, Ordering::SeqCst);
+        (previous, reported) = (None, false);
+        let mut stage = -1;
+        let mut picture: Result<Picture, OpenError> = Ok(first);
+        loop {
+            match picture {
+                Ok(p) => {
+                    if me.stopping() {
+                        break;
+                    }
+                    if p.stage != stage {
+                        stage = p.stage;
+                        info!(size = ?p.size, "encoding");
+                        *shared.active.lock().unwrap() = Some(me.job.lock().unwrap().clone());
+                        let _ = tx.send(MediaFrame::Opened(Ok(p.size)));
+                    }
+                    frames += 1;
+                    *me.last.lock().unwrap() = Instant::now();
+                    if tx.send(MediaFrame::Video { data: p.data, keyframe: p.keyframe, taken: p.taken }).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    warn!("capture broke off, opening it again: {}", e.text());
+                    break;
+                }
+            }
+            picture = run.next();
         }
-        let au = unsafe { std::slice::from_raw_parts(data, size as usize) };
-        frames += 1;
-        let data = strip_nals(au, &[6, 12]);
-        if tx.send(MediaFrame::Video { data, keyframe: key != 0 }).is_err() {
-            return;
+        *me.handle.lock().unwrap() = None;
+        drop(run);
+        if !me.stopping() {
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
     info!(frames, "video encoder stopped");
@@ -464,7 +824,10 @@ impl MediaSource for LavcSource {
         self.max = (width, height);
         self.tx = Some(tx);
         self.restart_audio();
-        self.start_video()
+        let job = Job { settings: self.settings.clone(), tuning: self.tuning.clone(), max: self.max };
+        let size = job.capture(None).size;
+        self.apply();
+        Ok(size)
     }
 
     fn stop(&mut self) {
@@ -481,55 +844,44 @@ impl MediaSource for LavcSource {
         }
     }
 
-    fn set_capture(&mut self, c: &steamlink_net::stream::CaptureSettings) -> Option<(u32, u32)> {
+    fn set_capture(&mut self, c: &steamlink_net::stream::CaptureSettings) {
         self.settings.window = c.window;
         self.settings.height = c.height;
         self.settings.fill = c.fill;
-        if self.worker.is_none() {
-            return None;
-        }
-        match self.start_video() {
-            Ok(size) => Some(size),
-            Err(e) => {
-                warn!("could not change the capture: {e}");
-                None
-            }
-        }
+        self.apply();
     }
 
-    fn set_display(&mut self, index: u32) -> Option<(u32, u32)> {
+    fn set_display(&mut self, index: u32) {
         self.settings.display = index;
         self.settings.window = None;
-        if self.worker.is_none() {
-            return None;
-        }
-        match self.start_video() {
-            Ok(size) => Some(size),
-            Err(e) => {
-                warn!("could not switch display: {e}");
-                None
-            }
-        }
+        self.apply();
     }
 
-    fn set_encoder(&mut self, name: &str) -> Result<Option<(u32, u32)>, String> {
+    fn set_encoder(&mut self, name: &str) -> Result<bool, String> {
         let encoder: Encoder = name.parse()?;
         if encoder != self.settings.encoder {
             // A preset of one encoder (p4) means nothing to another (superfast).
             self.tuning.preset.clear();
         }
         self.settings.encoder = encoder;
-        // Not streaming: the choice applies to the next stream.
-        if self.tx.is_none() {
-            return Ok(None);
+        self.apply();
+        Ok(self.tx.is_some())
+    }
+
+    fn change_failed(&mut self) {
+        if let Some(job) = self.shared.active.lock().unwrap().clone() {
+            self.settings = VideoSettings { bitrate_kbps: self.settings.bitrate_kbps, ..job.settings };
+            self.tuning = job.tuning;
         }
-        self.start_video().map(Some).map_err(|e| e.to_string())
     }
 
     fn set_bitrate(&mut self, kbps: u32) {
         self.settings.bitrate_kbps = kbps;
-        if let Some(w) = &self.worker {
-            unsafe { lav_set_bitrate(w.enc.0, kbps as c_int) };
+        self.shared.bitrate.store(kbps, Ordering::SeqCst);
+        for w in &self.workers {
+            if let Some(h) = w.handle.lock().unwrap().as_ref() {
+                unsafe { lav_set_bitrate(h.0, kbps as c_int) };
+            }
         }
     }
 
@@ -544,8 +896,10 @@ impl MediaSource for LavcSource {
     }
 
     fn request_keyframe(&mut self) {
-        if let Some(w) = &self.worker {
-            unsafe { lav_request_idr(w.enc.0) };
+        for w in &self.workers {
+            if let Some(h) = w.handle.lock().unwrap().as_ref() {
+                unsafe { lav_request_idr(h.0) };
+            }
         }
     }
 }

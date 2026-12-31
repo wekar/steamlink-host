@@ -5,6 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions), feature = "tray"), windows_subsystem = "windows")]
 
 mod access;
+mod admin;
 mod apps;
 mod autostart;
 mod confine;
@@ -25,7 +26,7 @@ use steamlink_net::discovery::HostInfo;
 use steamlink_net::remote::{self, HostContext};
 use steamlink_net::store::Store;
 use steamlink_encode::{Encoder, FfmpegSource, VideoSettings};
-use steamlink_net::stream::{self, AudioOut, StreamConfig};
+use steamlink_net::stream::{self, AudioOut, BoxLink, StreamConfig};
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
@@ -58,9 +59,17 @@ struct Args {
     fps: u32,
     /// Forward error correction for video, in percent of extra packets
     /// (repairs lost packets without a hitch; 0 turns it off).
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 5)]
     fec: u32,
-    /// Highest video bitrate in kbit/s (default 10000, or the panel's choice).
+    /// Wait for this process to end first (used when the host restarts itself).
+    #[arg(long, hide = true)]
+    wait_for: Option<u32>,
+    /// How the Steam Link box is connected: wifi or cable (default: wifi, or
+    /// the panel's choice). Sets the sending speed and the highest bitrate.
+    #[arg(long)]
+    link: Option<BoxLink>,
+    /// Highest video bitrate in kbit/s (default: 10000 on wifi, 30000 on
+    /// cable, or the panel's choice; at most 10000 / 60000).
     #[arg(long)]
     bitrate: Option<u32>,
     /// Lowest bitrate the dynamic bitrate may choose (below ~7.5 Mbit/s 1080p60 stutters).
@@ -133,12 +142,19 @@ async fn main() -> anyhow::Result<()> {
         return web::ctl(CONTROL_PORT, &argv[2..]).await;
     }
     let args = Args::parse();
+    if let Some(pid) = args.wait_for {
+        admin::wait_for(pid);
+    }
     // 1 ms timer resolution (Windows defaults to 15.6 ms), for packet pacing.
     // Per-monitor DPI awareness: real pixel coordinates for windows, monitors
     // and the pointer clip on scaled displays.
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::Media::timeBeginPeriod(1);
+        // Ahead of whatever else keeps the PC busy (Steam does it too): a late
+        // picture or sound is a hitch.
+        use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
@@ -152,6 +168,12 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::load_or_create(args.state.clone().unwrap_or_else(Store::default_path))?;
     tracing::info!(path = %store.path().display(), paired = store.devices.len(), "state loaded");
     let prefs = prefs::PrefsFile::load(store.path().with_file_name("settings.json"));
+    if prefs.prefs.admin == Some(true) && !admin::is_admin() && args.wait_for.is_none() {
+        match admin::restart(true) {
+            Ok(()) => return Ok(()),
+            Err(e) => tracing::warn!("not running as administrator: {e}"),
+        }
+    }
     let access = Arc::new(Mutex::new(access::Access::load(store.path().with_file_name("panel-access.json"))));
     let ca_path = store.path().with_file_name("panel-ca.json");
     // Command line flags first, then what was chosen on the panel, then defaults.
@@ -162,7 +184,8 @@ async fn main() -> anyhow::Result<()> {
     args.audio = args.audio.or_else(|| p.audio.as_deref().and_then(|a| a.parse().ok()));
     args.encoder = args.encoder.or_else(|| p.encoder.as_deref().and_then(|e| e.parse().ok()));
     let display = args.display.unwrap_or(0);
-    let bitrate = args.bitrate.unwrap_or(10_000);
+    let link = args.link.or_else(|| p.link.as_deref().and_then(|l| l.parse().ok())).unwrap_or_default();
+    let bitrate = args.bitrate.unwrap_or(link.default_kbps()).min(link.max_kbps());
     let audio_out = args.audio.unwrap_or(AudioOut::Box);
     let encoder = args.encoder.unwrap_or_else(default_encoder);
     let name = args.name.clone().or(p.name.clone()).unwrap_or_else(computer_name);
@@ -179,6 +202,7 @@ async fn main() -> anyhow::Result<()> {
         out_height: p.out_height.unwrap_or(0),
         fill: p.fill.unwrap_or(false),
         confine: p.confine.unwrap_or(false) && confine::SUPPORTED,
+        link: link.name().into(),
         bitrate_max_kbps: bitrate,
         bitrate_kbps: bitrate,
         ..Default::default()
@@ -210,6 +234,7 @@ async fn main() -> anyhow::Result<()> {
         audio_channels: 2,
         fec_percent: args.fec,
         bitrate_kbps: bitrate,
+        link,
         adaptive_bitrate: !args.fixed_bitrate,
         min_bitrate_kbps: args.min_bitrate,
         opus_audio: !args.raw_audio,
@@ -219,14 +244,16 @@ async fn main() -> anyhow::Result<()> {
     // Phones reach the panel only after pairing (see access.rs), so the network
     // bind is safe; it is still opt-in (--web-lan or the panel's switch).
     let lan = args.web_lan || p.web_lan == Some(true);
-    let bind: std::net::IpAddr = if lan { [0, 0, 0, 0].into() } else { [127, 0, 0, 1].into() };
+    let (lan_tx, lan_rx) = mpsc::unbounded_channel();
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<Inject>();
     let prefs = Arc::new(Mutex::new(prefs));
     tokio::spawn(launch_on_stream(status.clone(), prefs.clone()));
     confine::spawn(status.clone());
     #[cfg(windows)]
     tokio::spawn(follow_window(status.clone(), cmd_tx.clone()));
+    let quit = Arc::new(tokio::sync::Notify::new());
     let panel = web::Panel {
+        quit: quit.clone(),
         status: status.clone(),
         pins: pin_tx.clone(),
         commands: cmd_tx,
@@ -235,16 +262,20 @@ async fn main() -> anyhow::Result<()> {
         host: ctx.clone(),
         access,
         port: args.control_port,
-        lan,
-        // HTTPS is for phones; a panel only on localhost does not need it.
-        tls: if args.no_tls || !lan {
-            None
-        } else {
-            let ips: Vec<std::net::IpAddr> = if_addrs::get_if_addrs().unwrap_or_default().into_iter().map(|i| i.ip()).filter(|ip| ip.is_ipv4()).collect();
-            tls::setup(ca_path, &computer_name(), &ips)
-        },
+        lan: false,
+        lan_switch: lan_tx,
+        tls: None,
     };
-    tokio::spawn(web::serve(bind, args.control_port, panel));
+    // HTTPS is for phones; a panel only on localhost does not need it.
+    let no_tls = args.no_tls;
+    let make_tls = move || {
+        if no_tls {
+            return None;
+        }
+        let ips: Vec<std::net::IpAddr> = if_addrs::get_if_addrs().unwrap_or_default().into_iter().map(|i| i.ip()).filter(|ip| ip.is_ipv4()).collect();
+        tls::setup(ca_path.clone(), &computer_name(), &ips)
+    };
+    tokio::spawn(web::serve(lan, lan_rx, make_tls, panel));
     // Input from the box and from the phone remote go to one injector thread.
     tokio::spawn(async move {
         while let Some(ev) = input_rx.recv().await {
@@ -287,18 +318,23 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let quit = Arc::new(tokio::sync::Notify::new());
     #[cfg(feature = "tray")]
     if !args.no_tray {
         tray::spawn(status.clone(), args.control_port, quit.clone());
     }
-    tokio::select! {
-        _ = quit.notified() => tracing::info!("quit from the tray"),
-        r = remote::run(ctx, pin_rx) => r?,
-        r = stream::run(session_rx, media, cfg, input_tx, cmd_rx, status) => r?,
-        _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
-    }
-    Ok(())
+    let r: anyhow::Result<()> = tokio::select! {
+        _ = quit.notified() => {
+            tracing::info!("quitting");
+            Ok(())
+        }
+        r = remote::run(ctx, pin_rx) => r.map(drop).map_err(Into::into),
+        r = stream::run(session_rx, media, cfg, input_tx, cmd_rx, status) => r.map(drop).map_err(Into::into),
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("stopping");
+            Ok(())
+        }
+    };
+    r
 }
 
 /// Log to the console; a window-less Windows build started without one
@@ -380,9 +416,6 @@ async fn follow_window(status: steamlink_net::status::SharedStatus, commands: mp
     let mut last: Option<(u64, (i32, i32, u32, u32))> = None;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if std::env::var("STEAMLINK_CAPTURE").as_deref() == Ok("wgc") {
-            continue; // Windows.Graphics.Capture follows the window itself
-        }
         let (window, height, fill, display) = {
             let s = status.lock().unwrap();
             (s.window, s.out_height, s.fill, s.display)
@@ -391,13 +424,19 @@ async fn follow_window(status: steamlink_net::status::SharedStatus, commands: mp
             last = None;
             continue;
         };
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(w as usize as _) } != 0 {
+            continue; // Windows does not draw it: the picture stands still until it is opened
+        }
         match steamlink_encode::displays::window_rect(w) {
-            Some(rect) => {
+            Some(mut rect) => {
+                if steamlink_encode::lavc::window_by(w) != steamlink_encode::lavc::WindowBy::Crop {
+                    (rect.0, rect.1) = (0, 0); // captured wherever it is: only its size counts
+                }
                 if let Some((lw, lrect)) = last
                     && lw == w
                     && lrect != rect
                 {
-                    tracing::info!(?rect, "the streamed window moved");
+                    tracing::info!(?rect, "the streamed window changed");
                     let _ = commands.send(stream::Command::SetCapture(stream::CaptureSettings { window: Some(w), height, fill }));
                 }
                 last = Some((w, rect));

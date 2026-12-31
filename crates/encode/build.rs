@@ -32,5 +32,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-lib=dl");
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        for lib in ["user32", "gdi32", "dwmapi"] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
     println!("cargo:rustc-cfg=lavc");
 }

@@ -6,7 +6,7 @@ const NAME: &str = "steamlink-host";
 /// The command line that starts this host again (this exe + its flags).
 fn command_line() -> Result<(String, Vec<String>), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = crate::admin::own_args();
     Ok((exe.to_string_lossy().into_owned(), args))
 }
 
@@ -31,12 +31,8 @@ mod imp {
             let (exe, args) = super::command_line()?;
             let mut cmd = format!("\"{exe}\"");
             for a in args {
-                if a.contains(' ') {
-                    cmd.push_str(&format!(" \"{a}\""));
-                } else {
-                    cmd.push(' ');
-                    cmd.push_str(&a);
-                }
+                cmd.push(' ');
+                cmd.push_str(&crate::admin::quote(&a));
             }
             reg(&["add", KEY, "/v", super::NAME, "/t", "REG_SZ", "/d", &cmd, "/f"])
         } else {

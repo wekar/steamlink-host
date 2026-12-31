@@ -335,7 +335,7 @@ impl MediaSource for FfmpegSource {
             let mut splitter = AccessUnits::default();
             let send = |au: Vec<u8>| {
                 let keyframe = contains_idr(&au);
-                tx.send(MediaFrame::Video { data: au, keyframe }).is_ok()
+                tx.send(MediaFrame::Video { data: au, keyframe, taken: std::time::Instant::now() }).is_ok()
             };
             loop {
                 match chunk_rx.recv_timeout(std::time::Duration::from_millis(2)) {
@@ -360,21 +360,21 @@ impl MediaSource for FfmpegSource {
         Ok((width, height))
     }
 
-    fn set_display(&mut self, index: u32) -> Option<(u32, u32)> {
+    fn set_display(&mut self, index: u32) {
         self.settings.display = index;
-        self.restart_video()
+        self.restart_and_report();
     }
 
-    fn set_capture(&mut self, c: &steamlink_net::stream::CaptureSettings) -> Option<(u32, u32)> {
+    fn set_capture(&mut self, c: &steamlink_net::stream::CaptureSettings) {
         if c.window.is_some() || c.height != 0 || c.fill {
             warn!("window capture and picture size need the in-process encoder (FFmpeg libraries); the ffmpeg CLI keeps the monitor");
         }
-        None
     }
 
-    fn set_encoder(&mut self, name: &str) -> Result<Option<(u32, u32)>, String> {
+    fn set_encoder(&mut self, name: &str) -> Result<bool, String> {
         self.settings.encoder = name.parse()?;
-        Ok(self.restart_video())
+        self.restart_and_report();
+        Ok(self.tx.is_some())
     }
 
     fn request_keyframe(&mut self) {
@@ -419,6 +419,13 @@ impl FfmpegSource {
             .into_iter()
             .find(|d| d.index == self.settings.display)
             .map_or(self.max, |d| (d.width, d.height))
+    }
+
+    /// Restart ffmpeg and tell the stream about it.
+    fn restart_and_report(&mut self) {
+        let Some(tx) = self.tx.clone() else { return };
+        let r = self.restart_video().ok_or_else(|| "ffmpeg could not be started".to_owned());
+        let _ = tx.send(MediaFrame::Opened(r));
     }
 
     /// Restart ffmpeg with the current settings, keeping audio running.

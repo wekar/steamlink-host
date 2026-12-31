@@ -14,6 +14,8 @@ pub struct Prefs {
     pub display: Option<u32>,
     /// "box", "pc" or "both".
     pub audio: Option<String>,
+    /// How the box is connected: "wifi" or "cable".
+    pub link: Option<String>,
     /// Highest bitrate, kbit/s.
     pub bitrate: Option<u32>,
     /// Application started when a box begins to stream (an `apps::list` id).
@@ -28,6 +30,8 @@ pub struct Prefs {
     pub fill: Option<bool>,
     /// Keep the pointer inside the streamed monitor/window (default off).
     pub confine: Option<bool>,
+    /// Windows: run as administrator (to control such windows).
+    pub admin: Option<bool>,
 }
 
 pub struct PrefsFile {

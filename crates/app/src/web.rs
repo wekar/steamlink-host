@@ -4,7 +4,7 @@
 //! * `GET  /`, `/remote`, `/manifest.json`   pages
 //! * `GET  /api/status`, `/api/displays`
 //! * `POST /api/audio?out=box|pc|both`, `/api/pin?pin=1234`, `/api/display?index=N`,
-//!   `/api/bitrate?kbps=N`, `/api/disconnect`, `/api/power?action=lock|sleep|shutdown`
+//!   `/api/link?kind=wifi|cable`, `/api/bitrate?kbps=N`, `/api/disconnect`, `/api/power?action=lock|sleep|shutdown`
 //! * `GET  /api/encoders`, `/api/apps`, `/api/settings`
 //! * `POST /api/encoder?name=nvenc`, `/api/name?name=..`, `/api/app?id=..` (empty = none),
 //!   `/api/app/launch?id=..`
@@ -19,7 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 use base64::Engine;
 use sha1::{Digest, Sha1};
 use steamlink_net::status::SharedStatus;
-use steamlink_net::stream::{AudioOut, Command};
+use steamlink_net::stream::{AudioOut, BoxLink, Command};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -45,15 +45,29 @@ pub struct Panel {
     /// Paired phones and pairing requests.
     pub access: Arc<Mutex<Access>>,
     pub port: u16,
-    /// The panel is reachable from the network (bound to 0.0.0.0).
+    /// The panel is reachable from the network (bound to 0.0.0.0). This and
+    /// `tls` are kept by `serve`; a connection sees them as it was accepted.
     pub lan: bool,
+    pub lan_switch: mpsc::UnboundedSender<LanSwitch>,
+    /// Ends the program.
+    pub quit: Arc<tokio::sync::Notify>,
     /// HTTPS with our own CA (see tls.rs); None = plain HTTP only.
     pub tls: Option<Arc<crate::tls::Tls>>,
 }
 
+/// Open the panel to the network (or close it), and where the outcome goes.
+pub type LanSwitch = (bool, tokio::sync::oneshot::Sender<Result<(), String>>);
+
 /// A panel connection: plain TCP or TLS over it.
 trait Conn: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Conn for T {}
+
+/// A connection must finish the TLS handshake, and then send its request, within this time.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn in_time<T>(f: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    tokio::time::timeout(REQUEST_TIMEOUT, f).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
 
 /// The Host header names this PC by a loopback name (not a DNS-rebinding
 /// name that happens to resolve to 127.0.0.1).
@@ -120,29 +134,100 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub async fn serve(bind: IpAddr, port: u16, panel: Panel) {
-    let listener = match TcpListener::bind((bind, port)).await {
+/// Listen on every address or on localhost only. The port may need a moment
+/// to become free after the previous listener.
+async fn listen(lan: bool, port: u16) -> std::io::Result<TcpListener> {
+    let ip: IpAddr = if lan { [0, 0, 0, 0].into() } else { [127, 0, 0, 1].into() };
+    let mut tries = 0;
+    loop {
+        match TcpListener::bind((ip, port)).await {
+            Err(_) if tries < 20 => tries += 1,
+            r => return r,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Run the panel. `switch` opens it to the network or closes it while running;
+/// `make_tls` makes the certificate for the addresses of that moment.
+pub async fn serve(
+    lan: bool,
+    mut switch: mpsc::UnboundedReceiver<LanSwitch>,
+    make_tls: impl Fn() -> Option<Arc<crate::tls::Tls>>,
+    mut panel: Panel,
+) {
+    let port = panel.port;
+    let mut listener = match listen(lan, port).await {
         Ok(l) => l,
         Err(e) => return warn!("control panel port {port} unavailable: {e}"),
     };
-    let scheme = if panel.tls.is_some() { "https" } else { "http" };
-    if bind.is_unspecified() {
-        for ip in lan_ips() {
-            info!("control panel: {scheme}://{ip}:{port}");
-        }
-    } else {
+    let set = |panel: &mut Panel, lan: bool| {
+        panel.lan = lan;
+        panel.tls = if lan { make_tls() } else { None };
         info!("control panel: http://localhost:{port}");
-    }
+        if lan {
+            let scheme = if panel.tls.is_some() { "https" } else { "http" };
+            for ip in lan_ips() {
+                info!("control panel: {scheme}://{ip}:{port}");
+            }
+        }
+    };
+    set(&mut panel, lan);
+    // Tells open connections of other devices when the network is closed.
+    let (open, _) = tokio::sync::watch::channel(lan);
     loop {
-        let Ok((sock, peer)) = listener.accept().await else { continue };
+        let accepted = tokio::select! {
+            a = listener.accept() => a,
+            Some((lan, reply)) = switch.recv() => {
+                let mut result = Ok(());
+                if lan != panel.lan {
+                    // Both cannot listen on the port at the same time.
+                    drop(listener);
+                    let (now, l) = match listen(lan, port).await {
+                        Ok(l) => (lan, Ok(l)),
+                        Err(e) => {
+                            result = Err(format!("port {port} is not available: {e}"));
+                            (panel.lan, listen(panel.lan, port).await)
+                        }
+                    };
+                    listener = match l {
+                        Ok(l) => l,
+                        Err(e) => return warn!("control panel port {port} unavailable: {e}"),
+                    };
+                    if result.is_ok() {
+                        set(&mut panel, now);
+                        open.send_replace(now);
+                    }
+                }
+                let _ = reply.send(result);
+                continue;
+            }
+        };
+        let (sock, peer) = match accepted {
+            Ok(c) => c,
+            Err(e) => {
+                // E.g. out of file descriptors: do not spin.
+                tracing::debug!("panel accept failed: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let _ = sock.set_nodelay(true);
         let panel = panel.clone();
+        let mut open = open.subscribe();
         tokio::spawn(async move {
+            let closed = async {
+                if peer.ip().is_loopback() || is_own_ip(peer.ip()) {
+                    std::future::pending::<()>().await;
+                }
+                let _ = open.wait_for(|open| !open).await;
+            };
+            let work = async {
             // HTTP and HTTPS on one port: a TLS ClientHello starts with 0x16.
             let mut first = [0u8; 1];
-            let is_tls = matches!(sock.peek(&mut first).await, Ok(1)) && first[0] == 0x16;
+            let is_tls = matches!(in_time(sock.peek(&mut first)).await, Ok(1)) && first[0] == 0x16;
             let r = match (&panel.tls, is_tls) {
-                (Some(tls), true) => match tls.acceptor.accept(sock).await {
+                (Some(tls), true) => match in_time(tls.acceptor.accept(sock)).await {
                     Ok(s) => handle(s, peer, true, &panel).await,
                     Err(e) => Err(e),
                 },
@@ -150,6 +235,11 @@ pub async fn serve(bind: IpAddr, port: u16, panel: Panel) {
             };
             if let Err(e) = r {
                 tracing::debug!(%peer, "panel request failed: {e}");
+            }
+            };
+            tokio::select! {
+                _ = work => {}
+                _ = closed => info!(%peer, "panel connection closed: the network is switched off"),
             }
         });
     }
@@ -175,8 +265,12 @@ fn bad(msg: &str) -> (&'static str, &'static str, String) {
 async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Panel) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = sock.read(&mut chunk).await?;
+        let n = match tokio::time::timeout_at(deadline, sock.read(&mut chunk)).await {
+            Ok(r) => r?,
+            Err(_) => return Ok(()),
+        };
         if n == 0 || buf.len() > 16 * 1024 {
             return Ok(());
         }
@@ -307,7 +401,7 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
             _ => unauthorized(),
         }),
         // Only the PC approves phones and changes how the panel is reached.
-        ("POST", "/api/pair/answer" | "/api/phones/remove" | "/api/weblan" | "/api/autostart") if !local => Some(forbidden()),
+        ("POST", "/api/pair/answer" | "/api/phones/remove" | "/api/weblan" | "/api/autostart" | "/api/admin") if !local => Some(forbidden()),
         _ => None,
     };
 
@@ -384,15 +478,16 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
             let scheme = if panel.tls.is_some() { "https" } else { "http" };
             let urls: Vec<String> =
                 if panel.lan { lan_ips().iter().map(|ip| format!("{scheme}://{ip}:{}", panel.port)).collect() } else { Vec::new() };
-            let web_lan = panel.prefs.lock().unwrap().prefs.web_lan.unwrap_or(false);
             if let Some(o) = v.as_object_mut() {
                 o.insert("local".into(), local.into());
                 o.insert("me".into(), phone.clone().into());
                 o.insert("phone_requests".into(), serde_json::to_value(pending).unwrap_or_default());
                 o.insert("phones".into(), serde_json::to_value(phones).unwrap_or_default());
                 o.insert("lan".into(), panel.lan.into());
+                o.insert("admin".into(), crate::admin::is_admin().into());
+                o.insert("admin_supported".into(), crate::admin::SUPPORTED.into());
+                o.insert("input_blocked".into(), crate::admin::input_blocked().into());
                 o.insert("lan_urls".into(), urls.into());
-                o.insert("web_lan_saved".into(), web_lan.into());
                 o.insert("tls_fingerprint".into(), panel.tls.as_ref().map(|t| t.fingerprint.clone()).into());
             }
             ("200 OK", "application/json", v.to_string())
@@ -410,8 +505,16 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
         }
         ("POST", "/api/weblan") => {
             let on = param("on").as_deref() == Some("1");
-            panel.save(|p| p.web_lan = Some(on));
-            ok()
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let _ = panel.lan_switch.send((on, reply));
+            match answer.await {
+                Ok(Ok(())) => {
+                    panel.save(|p| p.web_lan = Some(on));
+                    ok()
+                }
+                Ok(Err(e)) => bad(&e),
+                Err(_) => bad("the panel is stopping"),
+            }
         }
         ("GET", "/api/displays") => {
             ("200 OK", "application/json", serde_json::to_string(&steamlink_encode::displays::list()).unwrap_or_default())
@@ -447,14 +550,27 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
             }
             _ => bad("no such display"),
         },
+        ("POST", "/api/link") => match param("kind").unwrap_or_default().parse::<BoxLink>() {
+            Ok(l) => {
+                let k = l.default_kbps();
+                let _ = panel.commands.send(Command::SetLink(l, k));
+                {
+                    let mut st = panel.status.lock().unwrap();
+                    (st.link, st.bitrate_max_kbps) = (l.name().into(), k);
+                }
+                panel.save(|p| (p.link, p.bitrate) = (Some(l.name().into()), None));
+                ok()
+            }
+            Err(e) => bad(&e),
+        },
         ("POST", "/api/bitrate") => match param("kbps").and_then(|k| k.parse::<u32>().ok()) {
-            Some(k) if (1000..=100_000).contains(&k) => {
+            Some(k) if (1000..=link_max(panel)).contains(&k) => {
                 let _ = panel.commands.send(Command::SetBitrate(k));
                 panel.status.lock().unwrap().bitrate_max_kbps = k;
                 panel.save(|p| p.bitrate = Some(k));
                 ok()
             }
-            _ => bad("bitrate must be 1000..100000 kbit/s"),
+            _ => bad(&format!("bitrate must be 1000..{} kbit/s on this connection", link_max(panel))),
         },
         ("GET", "/api/sources") => {
             let wayland = sources::wayland();
@@ -605,6 +721,28 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
             Ok(()) => ok(),
             Err(e) => bad(&format!("could not change start-up: {e}")),
         },
+        ("POST", "/api/admin") => {
+            let on = param("on").as_deref() == Some("1");
+            if on == crate::admin::is_admin() {
+                panel.save(|p| p.admin = Some(on));
+                ok()
+            } else {
+                // Windows may ask first, and the answer can take a while.
+                match tokio::task::spawn_blocking(move || crate::admin::restart(on)).await {
+                    Ok(Ok(())) => {
+                        panel.save(|p| p.admin = Some(on));
+                        let quit = panel.quit.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            quit.notify_one();
+                        });
+                        ok()
+                    }
+                    Ok(Err(e)) => bad(&e),
+                    Err(e) => bad(&e.to_string()),
+                }
+            }
+        }
         ("POST", "/api/disconnect") => {
             let _ = panel.commands.send(Command::Disconnect);
             ok()
@@ -624,6 +762,11 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
     );
     sock.write_all(resp.as_bytes()).await?;
     sock.shutdown().await
+}
+
+/// The highest bitrate the box's connection can carry.
+fn link_max(panel: &Panel) -> u32 {
+    panel.status.lock().unwrap().link.parse::<BoxLink>().unwrap_or_default().max_kbps()
 }
 
 fn power(action: &str) -> Result<(), String> {
@@ -752,13 +895,14 @@ pub async fn ctl(port: u16, args: &[String]) -> anyhow::Result<()> {
         ["audio", out] => format!("POST /api/audio?out={out}"),
         ["pin", pin] => format!("POST /api/pin?pin={pin}"),
         ["display", i] => format!("POST /api/display?index={i}"),
+        ["link", k] => format!("POST /api/link?kind={k}"),
         ["bitrate", k] => format!("POST /api/bitrate?kbps={k}"),
         ["disconnect"] => "POST /api/disconnect".to_owned(),
         ["status"] => "GET /api/status".to_owned(),
         ["displays"] => "GET /api/displays".to_owned(),
         _ => {
             println!(
-                "usage: steamlink-host ctl status | displays | audio <box|pc|both> | pin <1234> | display <n> | bitrate <kbps> | disconnect"
+                "usage: steamlink-host ctl status | displays | audio <box|pc|both> | pin <1234> | display <n> | link <wifi|cable> | bitrate <kbps> | disconnect"
             );
             return Ok(());
         }
@@ -930,13 +1074,10 @@ const PAGE: &str = concat!(
     <h2>🎛️ Picture</h2>
     <label style="margin-top:0">Encoder</label>
     <div class="seg" id="encoders"></div>
+    <label>The Steam Link is connected by</label>
+    <div class="seg"><button data-link="wifi">📶 Wi-Fi</button><button data-link="cable">🔌 Cable</button></div>
     <label>Highest quality (adapts below it)</label>
     <select id="bitrate">
-      <option value="7500">7.5 Mbit/s · weak Wi-Fi</option>
-      <option value="10000">10 Mbit/s · Wi-Fi</option>
-      <option value="15000">15 Mbit/s</option>
-      <option value="20000">20 Mbit/s</option>
-      <option value="30000">30 Mbit/s · cable</option>
     </select>
   </section>
 
@@ -956,6 +1097,11 @@ const PAGE: &str = concat!(
     <div class="row"><input id="name" maxlength="40"><button class="btn" id="rename" style="flex:0 0 auto">Change</button></div>
     <label>Start with the computer</label>
     <div class="seg"><button data-auto="1">On</button><button data-auto="0">Off</button></div>
+    <div id="adminbox" style="display:none">
+      <label>Control windows that run as administrator</label>
+      <div class="seg"><button data-admin="1">On</button><button data-admin="0">Off</button></div>
+      <p class="sub" style="margin:8px 0 0">Windows blocks the mouse and keyboard there unless steamlink-host runs as administrator too. Changing it restarts steamlink-host.</p>
+    </div>
     <label>Power</label>
     <div class="row">
       <button class="btn" data-power="lock">🔒 Lock</button>
@@ -1048,6 +1194,20 @@ document.querySelectorAll("[data-power]").forEach(b => b.onclick = () => {
   if (a === "lock" || confirm(a === "sleep" ? "Put the PC to sleep?" : "Shut down the PC?")) post("/api/power?action=" + a);
 });
 $("pinform").onsubmit = (e) => { e.preventDefault(); post("/api/pin?pin=" + q($("pin").value)); $("pin").value = ""; };
+// What fits: 7.5-10 Mbit/s on Wi-Fi, up to 60 through the box's 100 Mbit/s port.
+const RATES = { wifi: [7500, 10000], cable: [10000, 15000, 20000, 30000, 45000, 60000] };
+let ratesFor = "";
+function drawRates(s) {
+  document.querySelectorAll("[data-link]").forEach(b => b.classList.toggle("on", b.dataset.link === s.link));
+  const list = [...(RATES[s.link] || RATES.wifi)];
+  if (!list.includes(s.bitrate_max_kbps)) list.push(s.bitrate_max_kbps);
+  list.sort((a, b) => a - b);
+  if (ratesFor !== String(list)) {
+    ratesFor = String(list);
+    $("bitrate").innerHTML = list.map(k => `<option value="${+k}">${k / 1000} Mbit/s</option>`).join("");
+  }
+}
+document.querySelectorAll("[data-link]").forEach(b => b.onclick = () => post("/api/link?kind=" + b.dataset.link));
 $("bitrate").onchange = () => post("/api/bitrate?kbps=" + $("bitrate").value);
 $("disconnect").onclick = () => { if (confirm("Disconnect the box?")) post("/api/disconnect"); };
 
@@ -1163,6 +1323,10 @@ document.querySelectorAll("[data-auto]").forEach(b => b.onclick = async () => { 
 $("appclear").onclick = async () => { await post("/api/app?id="); await loadSettings(); };
 $("applaunch").onclick = () => post("/api/app/launch?id=" + q(settings.launch_app));
 
+document.querySelectorAll("[data-admin]").forEach(b => b.onclick = () => {
+  if (b.classList.contains("on") || (status && status.session && !confirm("steamlink-host restarts and the stream ends. Go on?"))) return;
+  post("/api/admin?on=" + b.dataset.admin);
+});
 document.querySelectorAll("[data-lan]").forEach(b => b.onclick = () => post("/api/weblan?on=" + b.dataset.lan));
 function drawPhones(s) {
   const reqs = s.phone_requests || [];
@@ -1178,16 +1342,18 @@ function drawPhones(s) {
     ${s.local ? `<button class="btn danger" data-unpair="${esc(p.id)}">Remove</button>` : ""}</div>`).join("") || "No phone yet — open this panel on the phone and pair it";
   document.querySelectorAll("[data-unpair]").forEach(b => b.onclick = () => { if (confirm("Remove this phone? It will have to pair again.")) post("/api/phones/remove?id=" + q(b.dataset.unpair)); });
   $("lanbox").style.display = s.local ? "" : "none";
-  document.querySelectorAll("[data-lan]").forEach(b => b.classList.toggle("on", (b.dataset.lan === "1") === (s.web_lan_saved || s.lan)));
+  document.querySelectorAll("[data-lan]").forEach(b => b.classList.toggle("on", (b.dataset.lan === "1") === s.lan));
   $("lanhint").innerHTML = s.lan
     ? "Open on the phone: " + (s.lan_urls || []).map(u => `<b>${esc(u)}</b>`).join(" or ")
-    : (s.web_lan_saved ? "Applies after steamlink-host restarts." : "Only this PC can open the panel.");
+    : "Only this PC can open the panel.";
   $("tlsbox").style.display = s.local && s.tls_fingerprint ? "" : "none";
   $("tlsfp").textContent = s.tls_fingerprint || "";
   // The touchpad remote is for phones; on the PC itself it makes no sense.
   $("remotebtn").style.display = s.local ? "none" : "";
   // Things only the PC may change.
   document.querySelectorAll("[data-auto]").forEach(b => b.disabled = !s.local);
+  $("adminbox").style.display = s.local && s.admin_supported ? "" : "none";
+  document.querySelectorAll("[data-admin]").forEach(b => b.classList.toggle("on", (b.dataset.admin === "1") === s.admin));
 }
 const stat = (k, v) => `<div class="stat"><small>${k}</small><b>${v}</b></div>`;
 async function refresh() {
@@ -1202,6 +1368,7 @@ async function refresh() {
   document.querySelectorAll("[data-out]").forEach(b => b.classList.toggle("on", b.dataset.out === s.audio));
   markSources(s);
   document.querySelectorAll("[data-enc]").forEach(b => b.classList.toggle("on", b.dataset.enc === s.encoder));
+  drawRates(s);
   if (document.activeElement !== $("bitrate")) $("bitrate").value = String(s.bitrate_max_kbps);
   $("pair").style.display = s.pairing_request ? "block" : "none";
   $("pairwho").textContent = s.pairing_request ? `"${s.pairing_request}" wants to pair. Type the PIN shown on the TV.` : "";
@@ -1424,6 +1591,8 @@ const REMOTE: &str = concat!(
   #start button { background: #2f7de1; border-color: #2f7de1; font-size: 20px; padding: 18px 28px; }
   #type { position: fixed; left: -1000px; top: 50%; width: 10px; height: 10px; opacity: 0; }
   #state { position: fixed; top: 64px; right: 10px; font-size: 13px; color: #777; z-index: 1; }
+  #blocked { position: fixed; left: 12px; right: 12px; top: 30%; display: none; z-index: 2; background: #8b2b2b; border-radius: 12px;
+    padding: 14px; text-align: center; font-size: 15px; pointer-events: none; }
   #scr.on { background: #2f7de1; border-color: #2f7de1; }
   #view { position: fixed; left: 0; right: 0; top: 0; bottom: 0; background: #000; display: none; z-index: 1; }
   #view img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
@@ -1456,6 +1625,7 @@ const REMOTE: &str = concat!(
 <div id="view"><img id="shot" alt=""><div id="nopic">No picture of the screen yet.<br>Ubuntu with Wayland: allow the screen sharing on the PC once.</div>
   <div id="rot">Turn the phone sideways for a bigger picture</div></div>
 <div id="state"></div>
+<div id="blocked">The window in front runs as administrator, so Windows blocks the remote.<br>On the PC's panel: Computer → "Control windows that run as administrator" → On.</div>
 <div id="keys">
   <button data-k="Escape">Esc</button><button data-k="Tab">Tab</button><button data-k="Enter">Enter</button>
   <button data-k="Backspace">⌫</button><button data-k="ArrowLeft">←</button><button data-k="ArrowUp">↑</button>
@@ -1479,6 +1649,14 @@ function connect() {
   ws.onclose = () => { $("state").textContent = "disconnected"; if (active) setTimeout(connect, 1000); };
 }
 let active = false;
+// Say why nothing moves, instead of a dead pointer.
+setInterval(async () => {
+  if (!active || document.hidden) return;
+  try {
+    const s = await (await fetch("/api/status", { cache: "no-store" })).json();
+    $("blocked").style.display = s.input_blocked ? "block" : "none";
+  } catch {}
+}, 2000);
 $("go").onclick = async () => {
   active = true;
   $("start").style.display = "none";
@@ -1655,3 +1833,64 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && sc
 </html>
 "##
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn get(ip: IpAddr, port: u16, line: &str) -> Option<String> {
+        let mut s = tokio::time::timeout(std::time::Duration::from_secs(3), TcpStream::connect((ip, port))).await.ok()?.ok()?;
+        s.write_all(format!("{line} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).await.ok()?;
+        let mut r = String::new();
+        s.read_to_string(&mut r).await.ok()?;
+        Some(r)
+    }
+
+    /// The network switch works at once, both ways, with connections open.
+    #[tokio::test]
+    async fn network_switch_applies_at_once() {
+        let dir = std::env::temp_dir().join(format!("slh-lan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let status = SharedStatus::default();
+        let (pins, _p) = mpsc::unbounded_channel();
+        let (commands, _c) = mpsc::unbounded_channel();
+        let (inject, _i) = mpsc::unbounded_channel();
+        let (sessions, _s) = mpsc::unbounded_channel();
+        let (lan_switch, switch) = mpsc::unbounded_channel();
+        let store = steamlink_net::store::Store::load_or_create(dir.join("state.json")).unwrap();
+        let info = steamlink_net::discovery::HostInfo::new("test".into(), 1);
+        let prefs = Arc::new(Mutex::new(PrefsFile::load(dir.join("settings.json"))));
+        let panel = Panel {
+            status: status.clone(),
+            pins,
+            commands,
+            inject,
+            prefs: prefs.clone(),
+            host: Arc::new(HostContext { info: Mutex::new(info), store: Mutex::new(store), sessions, status }),
+            access: Arc::new(Mutex::new(Access::load(dir.join("access.json")))),
+            port,
+            lan: false,
+            lan_switch,
+            quit: Default::default(),
+            tls: None,
+        };
+        let ca = dir.join("ca.json");
+        tokio::spawn(serve(false, switch, move || crate::tls::setup(ca.clone(), "test", &lan_ips()), panel));
+        let here: IpAddr = [127, 0, 0, 1].into();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let mut held = Vec::new();
+        for on in [true, false, true, true, false] {
+            held.push(TcpStream::connect((here, port)).await.unwrap());
+            let r = get(here, port, &format!("POST /api/weblan?on={}", on as u8)).await.unwrap();
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            assert_eq!(prefs.lock().unwrap().prefs.web_lan, Some(on));
+            let r = get(here, port, "GET /api/status").await.unwrap();
+            assert!(r.contains(&format!("\"lan\":{on}")), "{r}");
+            assert_eq!(r.contains("\"tls_fingerprint\":null"), !on);
+            for ip in lan_ips() {
+                assert_eq!(get(ip, port, "GET /api/status").await.is_some(), on, "{ip}");
+            }
+        }
+    }
+}

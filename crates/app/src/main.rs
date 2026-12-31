@@ -336,6 +336,8 @@ fn make_media(args: &Args, mut settings: VideoSettings) -> Box<dyn stream::Media
         match steamlink_encode::in_process_source(settings.clone(), tuning, args.ffmpeg_dir.as_deref(), audio, audio_on_pc) {
             Ok(m) => {
                 tracing::info!("encoder backend: in-process FFmpeg");
+                // Find out which encoders this PC can use, before the panel asks.
+                std::thread::spawn(|| steamlink_encode::Encoder::support());
                 return m;
             }
             Err(e) if args.backend == Backend::Lavc => tracing::error!("cannot use the lavc backend: {e}"),

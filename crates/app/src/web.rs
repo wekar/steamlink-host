@@ -63,7 +63,15 @@ fn is_local_host(host: &str) -> bool {
     } else {
         host.rsplit_once(':').map_or(host, |(h, _)| h)
     };
-    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1"
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback() || is_own_ip(ip))
+}
+
+/// The address belongs to one of this PC's own network interfaces. A TCP
+/// connection from such an address comes from the PC itself (opened via its
+/// LAN address instead of localhost).
+fn is_own_ip(ip: IpAddr) -> bool {
+    if_addrs::get_if_addrs().unwrap_or_default().iter().any(|i| i.ip() == ip)
 }
 
 fn cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
@@ -190,7 +198,7 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
 
     // Who is asking: the PC itself, a paired phone, or someone else.
     let host = header("host").unwrap_or("");
-    let local = peer.ip().is_loopback() && is_local_host(host);
+    let local = (peer.ip().is_loopback() || is_own_ip(peer.ip())) && is_local_host(host);
     // Pages of other sites must not drive the panel (CSRF, also for /ws).
     if let Some(origin) = header("origin") {
         let o = origin.trim_start_matches("http://").trim_start_matches("https://");
@@ -201,12 +209,30 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
             return sock.shutdown().await;
         }
     }
-    let phone = if local {
-        None
+    let cookie_name = panel.access.lock().unwrap().cookie_name().to_owned();
+    // This installation's cookie, else the old shared name (a phone paired
+    // before every installation had its own cookie name).
+    let (phone, phone_token) = if local {
+        (None, None)
     } else {
-        cookie(header("cookie"), access::COOKIE).and_then(|t| panel.access.lock().unwrap().check(t).map(|p| p.name.clone()))
+        let mut a = panel.access.lock().unwrap();
+        [cookie_name.as_str(), access::LEGACY_COOKIE]
+            .into_iter()
+            .filter_map(|n| cookie(header("cookie"), n))
+            .find_map(|t| a.check(t).map(|p| (Some(p.name.clone()), Some(t))))
+            .unwrap_or((None, None))
     };
     let authed = local || phone.is_some();
+    // (Only on HTTPS: over HTTP the phone sends just the old non-Secure cookie.)
+    if https && !local && phone.is_none() && path != "/api/status" {
+        // A phone sent a panel cookie that matches no paired phone (removed on
+        // the PC, or a token of another installation). Never logs the token.
+        let own = cookie(header("cookie"), &cookie_name).is_some();
+        let old = cookie(header("cookie"), access::LEGACY_COOKIE).is_some();
+        if own || old {
+            info!(%peer, path, own_cookie = own, old_cookie = old, "panel cookie of an unknown phone: it has to pair again");
+        }
+    }
 
     // The CA certificate (to install on a phone), on HTTP and HTTPS.
     if method == "GET" && path == "/ca.crt" {
@@ -269,11 +295,7 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
                 Poll::Denied => "denied",
                 Poll::Unknown => "unknown",
                 Poll::Approved { token } => {
-                    extra_headers = format!(
-                        "Set-Cookie: {}={token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict{}\r\n",
-                        access::COOKIE,
-                        if https { "; Secure" } else { "" }
-                    );
+                    extra_headers = token_cookie(&cookie_name, &token, https);
                     "approved"
                 }
             };
@@ -305,6 +327,39 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
         .flatten();
         let head = match &img {
             Some(b) => format!("HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", b.len()),
+            None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+        };
+        sock.write_all(head.as_bytes()).await?;
+        if let Some(b) = img {
+            sock.write_all(&b).await?;
+        }
+        return sock.shutdown().await;
+    }
+
+    // A paired phone opening a page gets its cookie again: another year, and
+    // phones paired with the old SameSite=Strict cookie move to Lax, and the
+    // old shared cookie name moves to this installation's name.
+    if early.is_none() && method == "GET" && matches!(path, "/" | "/remote") {
+        if let Some(t) = phone_token {
+            extra_headers = token_cookie(&cookie_name, t, https);
+        }
+    }
+
+    // The phone's Screen view: what is streamed, as a JPEG (binary).
+    if early.is_none() && method == "GET" && path == "/api/screen" {
+        let max = param("max").and_then(|m| m.parse::<u32>().ok()).unwrap_or(1280).clamp(320, 1920);
+        let (window, display) = {
+            let s = panel.status.lock().unwrap();
+            (s.window, s.display)
+        };
+        let img = tokio::task::spawn_blocking(move || {
+            sources::screen_rect(window, display).and_then(|(x, y, w, h)| sources::screen_jpeg(x, y, w, h, max))
+        })
+        .await
+        .ok()
+        .flatten();
+        let head = match &img {
+            Some(b) => format!("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", b.len()),
             None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
         };
         sock.write_all(head.as_bytes()).await?;
@@ -470,15 +525,25 @@ async fn handle(mut sock: impl Conn, peer: SocketAddr, https: bool, panel: &Pane
             }
         }
         ("GET", "/api/encoders") => {
-            let names: Vec<_> = steamlink_encode::Encoder::AVAILABLE.iter().map(|e| e.name()).collect();
-            ("200 OK", "application/json", serde_json::to_string(&names).unwrap_or_default())
+            let list: Vec<_> = steamlink_encode::Encoder::support()
+                .iter()
+                .map(|(e, why)| serde_json::json!({ "name": e.name(), "ok": why.is_none(), "reason": why }))
+                .collect();
+            ("200 OK", "application/json", serde_json::to_string(&list).unwrap_or_default())
         }
         ("POST", "/api/encoder") => match param("name").unwrap_or_default().parse::<steamlink_encode::Encoder>() {
+            Ok(e) if let Some(why) = e.unsupported_reason() => bad(&format!("{} cannot work on this PC: {why}", e.name())),
             Ok(e) if steamlink_encode::Encoder::AVAILABLE.contains(&e) => {
-                let _ = panel.commands.send(Command::SetEncoder(e.name().into()));
-                panel.status.lock().unwrap().encoder = e.name().into();
-                panel.save(|p| p.encoder = Some(e.name().into()));
-                ok()
+                let (reply, answer) = steamlink_net::stream::Reply::new();
+                let _ = panel.commands.send(Command::SetEncoder(e.name().into(), reply));
+                match tokio::time::timeout(std::time::Duration::from_secs(10), answer).await {
+                    Ok(Ok(Err(msg))) => bad(&format!("could not switch the encoder, kept the previous one ({msg})")),
+                    _ => {
+                        panel.status.lock().unwrap().encoder = e.name().into();
+                        panel.save(|p| p.encoder = Some(e.name().into()));
+                        ok()
+                    }
+                }
             }
             Ok(_) => bad("that encoder does not exist on this system"),
             Err(e) => bad(&e),
@@ -763,6 +828,8 @@ const PAGE: &str = concat!(
   .seg button { flex: 1; border: 0; background: transparent; color: var(--dim); padding: 10px 6px; border-radius: 9px; font: inherit; cursor: pointer; min-width: 4.5em; }
   .seg button.on { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; font-weight: 600; }
   .seg button:hover:not(.on) { color: var(--text); }
+  .seg button.na { opacity: .38; text-decoration: line-through; cursor: help; }
+  .seg button.na:hover { color: var(--dim); }
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
   .tile { background: var(--card2); border: 1px solid transparent; border-radius: 12px; padding: 12px; text-align: left; color: var(--text); font: inherit; cursor: pointer; }
   .tile.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--card2)); }
@@ -945,6 +1012,15 @@ const PAGE: &str = concat!(
   </div>
 </div>
 
+<div class="overlay" id="encinfo">
+  <div class="card dialog">
+    <h3 id="encinfotitle"></h3>
+    <p class="sub" style="margin:0" id="encinfotext"></p>
+    <div class="warnbox" id="encinfodetail"></div>
+    <div class="row"><button class="btn primary" id="encinfook">OK</button></div>
+  </div>
+</div>
+
 <div class="overlay" id="confirm">
   <div class="card dialog">
     <h3>Rename this computer?</h3>
@@ -1041,9 +1117,28 @@ document.querySelectorAll("[data-confine]").forEach(b => b.onclick = () => post(
 const ENC = { nvenc: "NVIDIA", amf: "AMD", qsv: "Intel", vaapi: "VA-API", x264: "CPU" };
 async function loadEncoders() {
   const es = await (await fetch("/api/encoders")).json();
-  $("encoders").innerHTML = es.map(e => `<button data-enc="${e}" title="${e}">${ENC[e] || e}</button>`).join("");
-  document.querySelectorAll("[data-enc]").forEach(b => b.onclick = () => post("/api/encoder?name=" + b.dataset.enc));
+  $("encoders").innerHTML = es.map(e => `<button data-enc="${e.name}" class="${e.ok ? "" : "na"}" title="${e.ok ? e.name : "Not available on this PC"}">${ENC[e.name] || e.name}</button>`).join("");
+  document.querySelectorAll("[data-enc]").forEach(b => b.onclick = () => {
+    const e = es.find(x => x.name === b.dataset.enc);
+    if (e && !e.ok) return encoderInfo(e);
+    post("/api/encoder?name=" + b.dataset.enc);
+  });
 }
+// Why an encoder cannot be used here: what it needs, and what FFmpeg said.
+const ENC_NEEDS = {
+  nvenc: "NVENC needs an NVIDIA graphics card (GeForce GTX 600 or newer) with the NVIDIA driver installed.",
+  amf: "AMF needs an AMD Radeon graphics card with the AMD driver installed.",
+  qsv: "Quick Sync needs an Intel processor with integrated graphics, or an Intel Arc card, with the Intel media driver installed.",
+  vaapi: "VA-API needs an Intel or AMD graphics card with a VA-API driver (Mesa for AMD, intel-media-va-driver for Intel). NVIDIA cards have no VA-API encoder: use NVENC on them.",
+  x264: "The CPU encoder (libx264) is missing from this FFmpeg build.",
+};
+function encoderInfo(e) {
+  $("encinfotitle").textContent = `${ENC[e.name] || e.name} (${e.name}) is not available on this PC`;
+  $("encinfotext").textContent = ENC_NEEDS[e.name] || "This encoder cannot be opened on this PC.";
+  $("encinfodetail").textContent = "Details: " + (e.reason || "unknown");
+  $("encinfo").classList.add("show");
+}
+$("encinfook").onclick = () => $("encinfo").classList.remove("show");
 function drawApps() {
   const f = $("appsearch").value.toLowerCase();
   const list = apps.filter(a => a.name.toLowerCase().includes(f)).slice(0, 200);
@@ -1148,6 +1243,18 @@ setInterval(refresh, 1000);
 "##
 );
 
+/// The phone's panel cookie. SameSite=Lax, not Strict: Strict is not sent when
+/// the phone comes from the http:// setup page (another "site" for the browser)
+/// or from a home-screen link, and the panel then asked to pair again. Requests
+/// from other sites are refused by the Origin check anyway, and Lax still keeps
+/// the cookie off their POSTs.
+fn token_cookie(name: &str, token: &str, https: bool) -> String {
+    format!(
+        "Set-Cookie: {name}={token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax{}\r\n",
+        if https { "; Secure" } else { "" }
+    )
+}
+
 /// What another device gets over plain HTTP when HTTPS is on: install our
 /// CA once, then continue on https://. `{FINGERPRINT}` is filled in.
 const SETUP_PAGE: &str = concat!(
@@ -1174,7 +1281,7 @@ const SETUP_PAGE: &str = concat!(
 </style>
 </head>
 <body>
-<div class="card">
+<div class="card" id="card" style="visibility:hidden">
   <div class="logo">🔒</div>
   <h1>Secure connection</h1>
   <p>The panel runs on HTTPS with this PC's own certificate. Install it once on this phone, then the panel opens without warnings.</p>
@@ -1188,7 +1295,20 @@ const SETUP_PAGE: &str = concat!(
   <a class="btn" id="go" href="#">2. Open the secure panel</a>
 </div>
 <script>
-document.getElementById("go").href = "https://" + location.host + "/";
+const secure = "https://" + location.host + "/";
+document.getElementById("go").href = secure;
+// Certificate already installed? Then the https:// panel loads without an
+// error: go straight there (the panel, or pairing if this phone is new).
+(async () => {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 2500);
+  try {
+    await fetch(secure + "manifest.json", { mode: "no-cors", cache: "no-store", signal: ctl.signal });
+    return location.replace(secure);
+  } catch {}
+  clearTimeout(timer);
+  document.getElementById("card").style.visibility = "visible";
+})();
 </script>
 </body>
 </html>
@@ -1224,7 +1344,7 @@ const PAIR_PAGE: &str = concat!(
 <body>
 <div class="card">
   <div class="logo">📺</div>
-  <div id="ask">
+  <div id="ask" style="visibility:hidden">
     <h1>Pair this phone</h1>
     <p>The PC has to allow this phone once. Then it opens the control panel right away.
       <a href="/ca.crt" style="color:#8bb8ff">Install the certificate</a> if the browser warned about this page.</p>
@@ -1243,6 +1363,15 @@ const PAIR_PAGE: &str = concat!(
 const $ = (id) => document.getElementById(id);
 const ua = navigator.userAgent;
 $("name").value = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android phone" : "Browser";
+// Already paired? (An older Strict cookie is not sent on a navigation from
+// another site, but it is on this same-origin request.) Then open the panel.
+(async () => {
+  try {
+    const r = await fetch("/api/status", { cache: "no-store" });
+    if (r.ok) return location.replace(location.pathname === "/remote" ? "/remote" : "/");
+  } catch {}
+  $("ask").style.visibility = "visible";
+})();
 function finish(title, hint) { $("ask").style.display = $("wait").style.display = "none"; $("done").style.display = "block"; $("donetext").textContent = title; $("donehint").textContent = hint; }
 $("go").onclick = async () => {
   const r = await fetch("/api/pair/request?name=" + encodeURIComponent($("name").value), { method: "POST" });
@@ -1295,6 +1424,25 @@ const REMOTE: &str = concat!(
   #start button { background: #2f7de1; border-color: #2f7de1; font-size: 20px; padding: 18px 28px; }
   #type { position: fixed; left: -1000px; top: 50%; width: 10px; height: 10px; opacity: 0; }
   #state { position: fixed; top: 64px; right: 10px; font-size: 13px; color: #777; z-index: 1; }
+  #scr.on { background: #2f7de1; border-color: #2f7de1; }
+  #view { position: fixed; left: 0; right: 0; top: 0; bottom: 0; background: #000; display: none; z-index: 1; }
+  #view img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+  #rot { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); background: #000b; color: #ccc; font-size: 13px;
+    padding: 6px 12px; border-radius: 8px; display: none; white-space: nowrap; }
+  #nopic { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; color: #777; text-align: center; padding: 20px; }
+  /* Screen view: the picture fills the screen, the bars come on top only
+     when the menu button asks for them. */
+  body.screen #pad, body.screen #bar, body.screen #keys { display: none; }
+  body.screen.bars #bar, body.screen.bars #keys { display: flex; background: #1c1c1ce6; }
+  body.screen #view { display: block; }
+  #menu { display: none; position: fixed; z-index: 3; top: max(8px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right));
+    padding: 6px 12px; font-size: 14px; background: #0009; border-color: #fff3; }
+  body.screen #menu { display: block; }
+  @media (orientation: portrait) { body.screen #rot { display: block; } }
+  @media (orientation: landscape) and (max-height: 520px) {
+    body.screen #bar, body.screen #keys { padding-top: 4px; padding-bottom: max(4px, env(safe-area-inset-bottom)); padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right)); }
+    body.screen button { padding: 6px 12px; font-size: 14px; }
+  }
 </style>
 </head>
 <body>
@@ -1302,7 +1450,11 @@ const REMOTE: &str = concat!(
 <div id="bar">
   <button id="exit">✕ Exit</button>
   <button id="kbd">⌨ Keyboard</button>
+  <button id="scr">🖥 Screen</button>
 </div>
+<button id="menu">☰ Menu</button>
+<div id="view"><img id="shot" alt=""><div id="nopic">No picture of the screen yet.<br>Ubuntu with Wayland: allow the screen sharing on the PC once.</div>
+  <div id="rot">Turn the phone sideways for a bigger picture</div></div>
 <div id="state"></div>
 <div id="keys">
   <button data-k="Escape">Esc</button><button data-k="Tab">Tab</button><button data-k="Enter">Enter</button>
@@ -1380,7 +1532,7 @@ let clickTimer = 0, tripleArmed = false, tripleTouch = false;
 function flushClick() { if (clickTimer) { clearTimeout(clickTimer); clickTimer = 0; send("c l"); } tripleArmed = false; }
 let acc = { x: 0, y: 0, w: 0 };
 const pad = document.body;
-function inBar(e) { return e.target.closest("#bar, #keys, #start"); }
+function inBar(e) { return e.target.closest("#bar, #keys, #start, #menu"); }
 pad.addEventListener("touchstart", (e) => {
   if (inBar(e)) return;
   e.preventDefault();
@@ -1448,6 +1600,56 @@ function end(e) {
   }
   maxFingers = 0;
 }
+
+// Screen view: the picture of what is streamed, refreshed as fast as the PC
+// answers (at most 10 per second), full screen; the touchpad gestures stay the
+// same on it. The menu button shows / hides the bars on top of the picture.
+var screenOn = false;
+const view = $("view"), shot = $("shot");
+let shotUrl = null, shotRunning = false;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+function layout() {
+  const bars = document.body.classList.contains("bars");
+  $("menu").style.top = bars ? ($("bar").offsetHeight + 8) + "px" : "";
+  $("menu").textContent = bars ? "✕ Hide" : "☰ Menu";
+}
+window.addEventListener("resize", layout);
+$("menu").onclick = () => { document.body.classList.toggle("bars"); layout(); };
+async function shotLoop() {
+  if (shotRunning) return;
+  shotRunning = true;
+  while (screenOn && !document.hidden) {
+    const t0 = performance.now();
+    try {
+      const max = Math.min(1920, Math.round(Math.max(view.clientWidth, view.clientHeight) * (window.devicePixelRatio || 1)));
+      const r = await fetch("/api/screen?max=" + max, { cache: "no-store" });
+      if (r.ok) {
+        const u = URL.createObjectURL(await r.blob());
+        await new Promise(res => { shot.onload = shot.onerror = res; shot.src = u; });
+        if (shotUrl) URL.revokeObjectURL(shotUrl);
+        shotUrl = u;
+        $("nopic").style.display = "none";
+      } else {
+        if (r.status === 401) { shotRunning = false; return location.reload(); }
+        $("nopic").style.display = "flex";
+        await sleep(1000);
+      }
+    } catch { await sleep(1000); }
+    const dt = performance.now() - t0;
+    if (dt < 100) await sleep(100 - dt);
+  }
+  shotRunning = false;
+}
+$("scr").onclick = () => {
+  screenOn = !screenOn;
+  document.body.classList.toggle("screen", screenOn);
+  document.body.classList.remove("bars");
+  $("scr").classList.toggle("on", screenOn);
+  layout();
+  try { if (screenOn) screen.orientation.lock("landscape").catch(() => {}); else screen.orientation.unlock(); } catch {}
+  if (screenOn) shotLoop();
+};
+document.addEventListener("visibilitychange", () => { if (!document.hidden && screenOn) shotLoop(); });
 </script>
 </body>
 </html>

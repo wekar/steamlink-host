@@ -622,3 +622,44 @@ int lav_opus_encode(LavOpus *o, const int16_t *pcm, int samples, uint8_t *out, i
     p_av_packet_unref(o->pkt);
     return n;
 }
+
+// Can this encoder work on this PC? Opens it (or its GPU device) once with a
+// tiny picture and closes it again. 0 = yes; otherwise the reason is in err.
+int lav_probe(const char *name, char *err, int errlen) {
+    if (!g_loaded) { snprintf(err, errlen, "FFmpeg not loaded"); return -1; }
+    const AVCodec *codec = p_avcodec_find_encoder_by_name(name);
+    if (!codec) { snprintf(err, errlen, "this FFmpeg build has no %s encoder", name); return -1; }
+    char e[256] = "";
+    int r;
+    // VA-API and QSV encode GPU frames: the device is what can be missing.
+    enum AVHWDeviceType dev = !strcmp(name, "h264_vaapi") ? AV_HWDEVICE_TYPE_VAAPI
+                            : !strcmp(name, "h264_qsv")   ? AV_HWDEVICE_TYPE_QSV
+                                                          : AV_HWDEVICE_TYPE_NONE;
+    if (dev != AV_HWDEVICE_TYPE_NONE) {
+        AVBufferRef *hw = NULL;
+        r = p_av_hwdevice_ctx_create(&hw, dev, NULL, NULL, 0);
+        if (hw) p_av_buffer_unref(&hw);
+        if (r < 0) {
+            p_av_strerror(r, e, sizeof e);
+            snprintf(err, errlen, "cannot open the GPU device: %s", e);
+            return -1;
+        }
+        return 0;
+    }
+    AVCodecContext *c = p_avcodec_alloc_context3(codec);
+    if (!c) { snprintf(err, errlen, "out of memory"); return -1; }
+    c->width = 640;
+    c->height = 480;
+    c->pix_fmt = !strcmp(name, "h264_amf") ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    c->time_base = (AVRational){1, 60};
+    c->framerate = (AVRational){60, 1};
+    c->bit_rate = 2000000;
+    r = p_avcodec_open2(c, codec, NULL);
+    p_avcodec_free_context(&c);
+    if (r < 0) {
+        p_av_strerror(r, e, sizeof e);
+        snprintf(err, errlen, "the encoder does not open: %s", e);
+        return -1;
+    }
+    return 0;
+}

@@ -5,6 +5,9 @@
 //! (other virtual desktops, suspended UWP apps), with a title; previews with
 //! PrintWindow (PW_RENDERFULLCONTENT, so GPU-drawn windows work too) and of
 //! monitors with a screen copy. Linux/X11: `xprop` + `xwininfo`, no previews.
+//!
+//! The phone's Screen view gets bigger JPEG pictures of what is picked to
+//! stream (`screen_rect` + `screen_jpeg`), with the mouse pointer drawn in.
 
 use serde::Serialize;
 
@@ -67,6 +70,7 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     use super::{Window, bmp, thumb_size};
+    use windows_sys::Win32::Foundation::POINT;
 
     fn text(f: impl Fn(*mut u16, i32) -> i32) -> String {
         let mut buf = [0u16; 512];
@@ -143,13 +147,19 @@ mod imp {
 
     /// Copy `w`x`h` pixels with `draw` into a memory bitmap, shrink to a preview.
     fn capture(w: i32, h: i32, draw: impl FnOnce(HDC) -> bool) -> Option<Vec<u8>> {
+        let (tw, th) = thumb_size(w as u32, h as u32);
+        capture_scaled(w, h, tw, th, draw).map(|px| bmp(tw, th, &px))
+    }
+
+    /// Copy `w`x`h` pixels with `draw` into a memory bitmap, shrink it to
+    /// `tw`x`th`: top-down BGRA rows.
+    fn capture_scaled(w: i32, h: i32, tw: u32, th: u32, draw: impl FnOnce(HDC) -> bool) -> Option<Vec<u8>> {
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
             let full_dc = CreateCompatibleDC(screen);
             let full = CreateCompatibleBitmap(screen, w, h);
             let old_full = SelectObject(full_dc, full);
             let drawn = draw(full_dc);
-            let (tw, th) = thumb_size(w as u32, h as u32);
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
             info.bmiHeader.biWidth = tw as i32;
@@ -166,7 +176,7 @@ mod imp {
                 SetStretchBltMode(thumb_dc, HALFTONE);
                 StretchBlt(thumb_dc, 0, 0, tw as i32, th as i32, full_dc, 0, 0, w, h, SRCCOPY);
                 let px = std::slice::from_raw_parts(bits as *const u8, (tw * th * 4) as usize);
-                result = Some(bmp(tw, th, px));
+                result = Some(px.to_vec());
                 SelectObject(thumb_dc, old_thumb);
             }
             if !thumb.is_null() {
@@ -203,6 +213,48 @@ mod imp {
             return None;
         }
         capture(r.right - r.left, r.bottom - r.top, |dc| unsafe { PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT) != 0 })
+    }
+
+    /// Draw the mouse pointer into `dc`, which holds the desktop from (`x`, `y`).
+    unsafe fn draw_cursor(dc: HDC, x: i32, y: i32) {
+        unsafe {
+            let mut ci: CURSORINFO = std::mem::zeroed();
+            ci.cbSize = size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 || ci.hCursor.is_null() {
+                return;
+            }
+            let mut ii: ICONINFO = std::mem::zeroed();
+            let (hx, hy) = if GetIconInfo(ci.hCursor as HICON, &mut ii) != 0 {
+                if !ii.hbmMask.is_null() {
+                    DeleteObject(ii.hbmMask as _);
+                }
+                if !ii.hbmColor.is_null() {
+                    DeleteObject(ii.hbmColor as _);
+                }
+                (ii.xHotspot as i32, ii.yHotspot as i32)
+            } else {
+                (0, 0)
+            };
+            let POINT { x: px, y: py } = ci.ptScreenPos;
+            DrawIconEx(dc, px - x - hx, py - y - hy, ci.hCursor as HICON, 0, 0, 0, std::ptr::null_mut(), DI_NORMAL);
+        }
+    }
+
+    /// The screen area at (`x`, `y`), `w`x`h`, with the pointer, scaled to fit
+    /// `max` pixels on the longer side (never up): (width, height, BGRA).
+    pub fn screen_pixels(x: i32, y: i32, w: u32, h: u32, max: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let s = (max as f64 / w.max(h).max(1) as f64).min(1.0);
+        let (tw, th) = (((w as f64 * s) as u32).max(1), ((h as f64 * s) as u32).max(1));
+        let px = capture_scaled(w as i32, h as i32, tw, th, |dc| unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            let ok = BitBlt(dc, 0, 0, w as i32, h as i32, screen, x, y, SRCCOPY) != 0;
+            ReleaseDC(std::ptr::null_mut(), screen);
+            if ok {
+                draw_cursor(dc, x, y);
+            }
+            ok
+        })?;
+        Some((tw, th, px))
     }
 
     pub fn monitor_thumb(x: i32, y: i32, w: u32, h: u32) -> Option<Vec<u8>> {
@@ -291,6 +343,67 @@ mod imp {
         None
     }
 
+    /// Wayland: the portal's picture (the monitor picked in its dialog).
+    /// X11: a copy of the root window with the pointer drawn in.
+    pub fn screen_pixels(x: i32, y: i32, w: u32, h: u32, max: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if steamlink_encode::portal_capture() {
+            let (pw, ph, px) = steamlink_encode::portal_snapshot()?;
+            return Some(super::fit(pw, ph, &px, max));
+        }
+        x11_pixels(x, y, w, h).map(|px| super::fit(w, h, &px, max))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn x11_pixels(x: i32, y: i32, w: u32, h: u32) -> Option<Vec<u8>> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xfixes::ConnectionExt as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen)?.root;
+        let img = conn.get_image(ImageFormat::Z_PIXMAP, root, x as i16, y as i16, w as u16, h as u16, !0).ok()?.reply().ok()?;
+        // 24-bit colour in 32-bit pixels, little-endian = BGRx.
+        let bpp = conn.setup().pixmap_formats.iter().find(|f| f.depth == img.depth).map_or(0, |f| f.bits_per_pixel);
+        if bpp != 32 || img.data.len() < (w * h * 4) as usize {
+            return None;
+        }
+        let mut px = img.data;
+        // The pointer: XFixes gives its picture as premultiplied ARGB.
+        let cursor = conn
+            .xfixes_query_version(4, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|_| conn.xfixes_get_cursor_image().ok())
+            .and_then(|c| c.reply().ok());
+        if let Some(c) = cursor {
+            let (cx, cy) = (c.x as i32 - c.xhot as i32 - x, c.y as i32 - c.yhot as i32 - y);
+            for j in 0..c.height as i32 {
+                for i in 0..c.width as i32 {
+                    let (dx, dy) = (cx + i, cy + j);
+                    if dx < 0 || dy < 0 || dx >= w as i32 || dy >= h as i32 {
+                        continue;
+                    }
+                    let argb = c.cursor_image[(j * c.width as i32 + i) as usize];
+                    let a = argb >> 24;
+                    if a == 0 {
+                        continue;
+                    }
+                    let d = ((dy as u32 * w + dx as u32) * 4) as usize;
+                    for (k, shift) in [(0, 0), (1, 8), (2, 16)] {
+                        let src = (argb >> shift) & 0xff;
+                        px[d + k] = (src + px[d + k] as u32 * (255 - a) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+        Some(px)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn x11_pixels(_x: i32, _y: i32, _w: u32, _h: u32) -> Option<Vec<u8>> {
+        None
+    }
+
     #[cfg(test)]
     #[test]
     fn xprop_strings() {
@@ -302,6 +415,65 @@ mod imp {
 #[cfg(windows)]
 pub use imp::bounds;
 pub use imp::{focus, monitor_thumb, window_thumb, windows};
+
+#[cfg_attr(windows, allow(dead_code))]
+/// Shrink BGRx pixels to fit `max` on the longer side (averaging each
+/// block; never larger): (width, height, pixels).
+fn fit(w: u32, h: u32, px: &[u8], max: u32) -> (u32, u32, Vec<u8>) {
+    let k = (max as f64 / w.max(h).max(1) as f64).min(1.0);
+    let (tw, th) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
+    if (tw, th) == (w, h) {
+        return (w, h, px[..(w * h * 4) as usize].to_vec());
+    }
+    let mut out = vec![0u8; (tw * th * 4) as usize];
+    for ty in 0..th {
+        let (y0, y1) = (ty * h / th, ((ty + 1) * h / th).max(ty * h / th + 1));
+        for tx in 0..tw {
+            let (x0, x1) = (tx * w / tw, ((tx + 1) * w / tw).max(tx * w / tw + 1));
+            let mut sum = [0u32; 3];
+            for y in y0..y1 {
+                let row = &px[((y * w + x0) * 4) as usize..((y * w + x1) * 4) as usize];
+                for p in row.chunks_exact(4) {
+                    sum[0] += p[0] as u32;
+                    sum[1] += p[1] as u32;
+                    sum[2] += p[2] as u32;
+                }
+            }
+            let n = (y1 - y0) * (x1 - x0);
+            let o = ((ty * tw + tx) * 4) as usize;
+            out[o..o + 3].copy_from_slice(&[(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]);
+            out[o + 3] = 255;
+        }
+    }
+    (tw, th, out)
+}
+
+/// What is picked to stream, in desktop pixels (x, y, width, height): the
+/// window, else the monitor (else the primary one).
+pub fn screen_rect(window: Option<u64>, display: u32) -> Option<(i32, i32, u32, u32)> {
+    #[cfg(windows)]
+    if let Some(r) = window.and_then(|w| imp::bounds(w as usize as _)) {
+        return Some((r.left, r.top, (r.right - r.left) as u32, (r.bottom - r.top) as u32));
+    }
+    #[cfg(not(windows))]
+    if let Some(r) = window.and_then(steamlink_encode::displays::window_rect) {
+        return Some(r);
+    }
+    let all = steamlink_encode::displays::list();
+    all.iter()
+        .find(|d| d.index == display)
+        .or_else(|| all.iter().find(|d| d.primary))
+        .or(all.first())
+        .map(|d| (d.x, d.y, d.width, d.height))
+}
+
+/// A JPEG of the screen area, at most `max` pixels on the longer side.
+pub fn screen_jpeg(x: i32, y: i32, w: u32, h: u32, max: u32) -> Option<Vec<u8>> {
+    let (tw, th, px) = imp::screen_pixels(x, y, w, h, max)?;
+    let mut out = Vec::with_capacity(px.len() / 10);
+    jpeg_encoder::Encoder::new(&mut out, 70).encode(&px, tw as u16, th as u16, jpeg_encoder::ColorType::Bgra).ok()?;
+    Some(out)
+}
 
 /// Wayland: windows are picked in the portal's dialog, not listed here.
 pub fn wayland() -> bool {
@@ -317,5 +489,20 @@ mod tests {
         assert_eq!(&b[..2], b"BM");
         assert_eq!(b.len(), 54 + 8); // row padded to 8 bytes
         assert_eq!(&b[54..60], &[1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn fit_averages() {
+        // 4x2 -> 2x1: each output pixel is the mean of a 2x2 block.
+        let mut px = Vec::new();
+        for v in [0u8, 100, 200, 40, 20, 100, 0, 80] {
+            px.extend_from_slice(&[v, v, v, 0]);
+        }
+        let (w, h, out) = super::fit(4, 2, &px, 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out[0], 55); // (0+100+20+100)/4
+        assert_eq!(out[4], 80); // (200+40+0+80)/4
+        // Never larger.
+        assert_eq!(super::fit(4, 2, &px, 100).0, 4);
     }
 }

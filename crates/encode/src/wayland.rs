@@ -10,6 +10,10 @@
 //! 3. The in-process encoder reads that pipe as `rawvideo` (see
 //!    `LavcSource::capture`), the same pixels x11grab gives.
 //!
+//! The phone's Screen view uses [`snapshot`]: a second portal session with its
+//! own restore token (so it never uses up the stream's), started on the
+//! first picture asked for and closed 10 s after the last one.
+//!
 //! Set `STEAMLINK_CAPTURE=x11` to use x11grab anyway (XWayland only sees X11
 //! windows), or `STEAMLINK_CAPTURE=portal` to force the portal.
 
@@ -17,9 +21,12 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
@@ -49,6 +56,21 @@ impl WaylandCapture {
     /// portal's dialog each time). The picture is cropped/scaled like
     /// [`crate::picture::geometry`]; `max` is the largest the box takes.
     pub fn start(fps: u32, max: (u32, u32), window: bool, height: u32, fill: bool) -> Result<Self, String> {
+        Self::start_with(fps, window, token_path(window), move |portal_size| {
+            let g = crate::picture::geometry(portal_size.unwrap_or(max), height, fill, max);
+            (g.size, g.cropped().then_some(g.crop))
+        })
+    }
+
+    /// `layout`: from the portal's picture size, the frame size and an
+    /// optional crop (left, top, right, bottom).
+    #[allow(clippy::type_complexity)]
+    fn start_with(
+        fps: u32,
+        window: bool,
+        token_file: PathBuf,
+        layout: impl FnOnce(Option<(u32, u32)>) -> ((u32, u32), Option<(u32, u32, u32, u32)>),
+    ) -> Result<Self, String> {
         let (ready_tx, ready_rx) = std_mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -59,7 +81,7 @@ impl WaylandCapture {
                     Err(e) => return drop(ready_tx.send(Err(format!("no runtime for the portal: {e}")))),
                 };
                 rt.block_on(async move {
-                    match portal(window).await {
+                    match portal(window, token_file).await {
                         Ok((session, fd, node, size)) => {
                             let _ = ready_tx.send(Ok((fd, node, size)));
                             // Keep the session open while the capture runs.
@@ -77,11 +99,12 @@ impl WaylandCapture {
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err("the screen sharing dialog was not answered".into()),
         };
-        let g = crate::picture::geometry(portal_size.unwrap_or(max), height, fill, max);
-        let size = g.size;
+        let (size, crop) = layout(portal_size);
         info!(node, ?portal_size, ?size, window, "portal screen capture");
-        let (l, t, r, b) = g.crop;
-        let crop = if g.cropped() { format!("! videocrop left={l} top={t} right={r} bottom={b} ") } else { String::new() };
+        let crop = match crop {
+            Some((l, t, r, b)) => format!("! videocrop left={l} top={t} right={r} bottom={b} "),
+            None => String::new(),
+        };
         let pipeline = format!(
             "pipewiresrc fd=3 path={node} always-copy=true do-timestamp=true ! videorate ! video/x-raw,framerate={fps}/1 \
              {crop}! videoconvert ! videoscale ! video/x-raw,format=BGRx,width={w},height={h} ! fdsink fd=1 sync=false",
@@ -132,12 +155,11 @@ fn token_path(window: bool) -> PathBuf {
 
 type PortalResult = (ashpd::desktop::Session<Screencast>, OwnedFd, u32, Option<(u32, u32)>);
 
-async fn portal(window: bool) -> Result<PortalResult, String> {
+async fn portal(window: bool, token_file: PathBuf) -> Result<PortalResult, String> {
     let e = |what: &str| {
         let what = what.to_owned();
         move |err: ashpd::Error| format!("screen sharing portal: {what}: {err}")
     };
-    let token_file = token_path(window);
     // A window is picked anew each time (the user chose "pick a window").
     let token = if window {
         None
@@ -179,4 +201,67 @@ async fn portal(window: bool) -> Result<PortalResult, String> {
     let size = stream.size().filter(|&(w, h)| w > 0 && h > 0).map(|(w, h)| (w as u32, h as u32));
     let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await.map_err(e("open PipeWire"))?;
     Ok((session, fd, node, size))
+}
+
+/// Longest side of the Screen view's pictures.
+const SNAP_MAX: u32 = 1280;
+/// The capture stops this long after the last picture was asked for.
+const SNAP_IDLE: Duration = Duration::from_secs(10);
+/// After a failed start (dialog refused), wait this long before asking again.
+const SNAP_RETRY: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Snap {
+    latest: Mutex<Option<(u32, u32, Arc<Vec<u8>>)>>,
+    last_use: Mutex<Option<Instant>>,
+    failed: Mutex<Option<Instant>>,
+    running: AtomicBool,
+}
+
+static SNAP: OnceLock<Arc<Snap>> = OnceLock::new();
+
+/// The newest picture of the screen for the phone's Screen view (BGRx, at
+/// most `SNAP_MAX` on the longer side), or None while the capture starts.
+/// The first call opens the portal (the PC may show its dialog once).
+pub fn snapshot() -> Option<(u32, u32, Vec<u8>)> {
+    let s = SNAP.get_or_init(Default::default).clone();
+    *s.last_use.lock().unwrap() = Some(Instant::now());
+    let retry_ok = s.failed.lock().unwrap().is_none_or(|t| t.elapsed() > SNAP_RETRY);
+    if retry_ok && !s.running.swap(true, Ordering::SeqCst) {
+        let s2 = s.clone();
+        if std::thread::Builder::new().name("screen-view".into()).spawn(move || snap_run(s2)).is_err() {
+            s.running.store(false, Ordering::SeqCst);
+        }
+    }
+    s.latest.lock().unwrap().as_ref().map(|(w, h, px)| (*w, *h, px.to_vec()))
+}
+
+fn snap_run(s: Arc<Snap>) {
+    let fit = |size: Option<(u32, u32)>| {
+        let (w, h) = size.unwrap_or((1920, 1080));
+        let k = (SNAP_MAX as f64 / w.max(h).max(1) as f64).min(1.0);
+        let even = |v: f64| ((v as u32) & !1).max(2);
+        ((even(w as f64 * k), even(h as f64 * k)), None)
+    };
+    match WaylandCapture::start_with(10, false, token_path(false).with_file_name("portal-token-screen"), fit) {
+        Err(e) => {
+            warn!("no picture for the phone's Screen view: {e}");
+            *s.failed.lock().unwrap() = Some(Instant::now());
+        }
+        Ok(mut cap) => {
+            *s.failed.lock().unwrap() = None;
+            let (w, h) = cap.size;
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            while s.last_use.lock().unwrap().is_some_and(|t| t.elapsed() < SNAP_IDLE) {
+                if let Err(e) = cap.stdout.read_exact(&mut buf) {
+                    warn!("Screen view capture ended: {e}");
+                    break;
+                }
+                *s.latest.lock().unwrap() = Some((w, h, Arc::new(buf.clone())));
+            }
+            info!("Screen view capture stopped");
+        }
+    }
+    *s.latest.lock().unwrap() = None;
+    s.running.store(false, Ordering::SeqCst);
 }

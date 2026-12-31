@@ -46,6 +46,7 @@ struct LavEnc {
 unsafe extern "C" {
     fn lav_load(dir: *const c_char) -> c_int;
     fn lav_error() -> *const c_char;
+    fn lav_probe(name: *const c_char, err: *mut c_char, errlen: c_int) -> c_int;
     fn lav_open(cfg: *const LavConfig, err: *mut c_char, errlen: c_int) -> *mut LavEnc;
     fn lav_last_error(e: *mut LavEnc) -> *const c_char;
     fn lav_request_idr(e: *mut LavEnc);
@@ -132,6 +133,28 @@ pub fn load(dir: Option<&Path>) -> Result<(), String> {
     Err(last)
 }
 
+/// Try to open the encoder once on this PC (FFmpeg must be loaded).
+/// `Err` says why it cannot work here.
+pub fn probe(encoder: Encoder) -> Result<(), String> {
+    let name = CString::new(encoder_ffmpeg_name(encoder)).unwrap_or_default();
+    let mut err = [0 as c_char; 512];
+    if unsafe { lav_probe(name.as_ptr(), err.as_mut_ptr(), err.len() as c_int) } == 0 {
+        Ok(())
+    } else {
+        Err(unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned())
+    }
+}
+
+fn encoder_ffmpeg_name(e: Encoder) -> &'static str {
+    match e {
+        Encoder::Nvenc => "h264_nvenc",
+        Encoder::Amf => "h264_amf",
+        Encoder::Qsv => "h264_qsv",
+        Encoder::Vaapi => "h264_vaapi",
+        Encoder::X264 => "libx264",
+    }
+}
+
 #[derive(Debug, Default)]
 struct Capture {
     graph: String,
@@ -178,13 +201,7 @@ impl LavcSource {
     }
 
     fn encoder_name(&self) -> &'static str {
-        match self.settings.encoder {
-            Encoder::Nvenc => "h264_nvenc",
-            Encoder::Amf => "h264_amf",
-            Encoder::Qsv => "h264_qsv",
-            Encoder::Vaapi => "h264_vaapi",
-            Encoder::X264 => "libx264",
-        }
+        encoder_ffmpeg_name(self.settings.encoder)
     }
 
     /// How to capture the chosen monitor, and the picture size it produces.
@@ -502,7 +519,8 @@ impl MediaSource for LavcSource {
             self.tuning.preset.clear();
         }
         self.settings.encoder = encoder;
-        if self.worker.is_none() {
+        // Not streaming: the choice applies to the next stream.
+        if self.tx.is_none() {
             return Ok(None);
         }
         self.start_video().map(Some).map_err(|e| e.to_string())

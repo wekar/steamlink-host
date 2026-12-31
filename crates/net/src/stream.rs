@@ -132,14 +132,31 @@ impl std::str::FromStr for AudioOut {
     }
 }
 
+/// Where the stream server answers a command, once.
+#[derive(Debug, Clone, Default)]
+pub struct Reply(Option<std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>>);
+
+impl Reply {
+    pub fn new() -> (Self, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self(Some(std::sync::Arc::new(std::sync::Mutex::new(Some(tx))))), rx)
+    }
+    fn send(&self, r: Result<(), String>) {
+        if let Some(tx) = self.0.as_ref().and_then(|m| m.lock().unwrap().take()) {
+            let _ = tx.send(r);
+        }
+    }
+}
+
 /// Commands for the running stream server.
 #[derive(Debug, Clone)]
 pub enum Command {
     SetAudio(AudioOut),
     SetDisplay(u32),
     SetBitrate(u32),
-    /// Switch the video encoder (nvenc, amf, qsv, vaapi, x264).
-    SetEncoder(String),
+    /// Switch the video encoder (nvenc, amf, qsv, vaapi, x264). The reply says
+    /// whether it opened; if not, the previous encoder keeps streaming.
+    SetEncoder(String, Reply),
     /// What to capture (a window instead of the monitor) and at what size.
     SetCapture(CaptureSettings),
     /// Drop the box's session (it goes back to its menu).
@@ -419,6 +436,8 @@ pub async fn run(
     let mut session: Option<Session> = None;
     let (media_tx, mut media_rx) = mpsc::unbounded_channel::<MediaFrame>();
     let mut tick = tokio::time::interval(Duration::from_millis(5));
+    // The encoder in use, to fall back to when a switch fails.
+    let mut encoder = status.lock().unwrap().encoder.clone();
     let mut rate = DynamicBitrate::new(cfg.bitrate_kbps, cfg.min_bitrate_kbps, cfg.adaptive_bitrate);
     let mut pace = tokio::time::interval(Duration::from_millis(1));
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -557,21 +576,48 @@ pub async fn run(
                         }
                     }
                 }
-                Command::SetEncoder(name) => match media.set_encoder(&name) {
-                    Ok(size) => {
-                        info!(encoder = %name, "encoder changed");
-                        rate.capture_changed = Instant::now();
-                        if let Some((w, h)) = size
-                            && let Some(s) = session.as_mut().filter(|s| s.phase == Phase::Streaming)
-                        {
-                            for p in s.start_video(w, h) { let _ = sock.send_to(&p, s.addr).await; }
-                            if let Some(ss) = status.lock().unwrap().session.as_mut() {
-                                (ss.width, ss.height) = (w, h);
+                Command::SetEncoder(name, reply) => {
+                    let previous = std::mem::replace(&mut encoder, name.clone());
+                    let result = match media.set_encoder(&name) {
+                        Ok(size) => {
+                            info!(encoder = %name, "encoder changed");
+                            Ok(size)
+                        }
+                        Err(e) => {
+                            // The new one does not open (e.g. VA-API without a VA
+                            // driver): bring the previous one back, or the box gets
+                            // no video and drops the stream.
+                            warn!(encoder = %name, "cannot switch encoder: {e}");
+                            encoder = previous;
+                            status.lock().unwrap().encoder = encoder.clone();
+                            match media.set_encoder(&encoder) {
+                                Ok(size) => {
+                                    info!(encoder = %encoder, "kept the previous encoder");
+                                    reply.send(Err(format!("{name}: {e}")));
+                                    Err(size)
+                                }
+                                Err(e2) => {
+                                    warn!(encoder = %encoder, "the previous encoder does not open either: {e2}");
+                                    reply.send(Err(format!("{name}: {e}")));
+                                    Err(None)
+                                }
                             }
                         }
+                    };
+                    if result.is_ok() {
+                        reply.send(Ok(()));
                     }
-                    Err(e) => warn!(encoder = %name, "cannot switch encoder: {e}"),
-                },
+                    let size = result.unwrap_or_else(|s| s);
+                    rate.capture_changed = Instant::now();
+                    if let Some((w, h)) = size
+                        && let Some(s) = session.as_mut().filter(|s| s.phase == Phase::Streaming)
+                    {
+                        for p in s.start_video(w, h) { let _ = sock.send_to(&p, s.addr).await; }
+                        if let Some(ss) = status.lock().unwrap().session.as_mut() {
+                            (ss.width, ss.height) = (w, h);
+                        }
+                    }
+                }
                 Command::SetBitrate(kbps) => {
                     info!(kbps, "bitrate limit changed");
                     rate.set_limit(kbps);

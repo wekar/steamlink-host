@@ -5,8 +5,14 @@
 //! * A phone pairs once: it asks (`request`), the PC's panel shows its name and
 //!   a 4-digit code that the phone shows too, and the user approves it on the
 //!   PC. The phone then gets a random 256-bit token in an HttpOnly,
-//!   SameSite=Strict cookie; only the token's SHA-256 is stored
+//!   SameSite=Lax cookie; only the token's SHA-256 is stored
 //!   (`panel-access.json` next to `state.json`). Phones can be removed again.
+//!
+//! Each installation has its own cookie name (`slh_token_<id>`, the id is kept
+//! in `panel-access.json`): two systems on one PC (dual boot: Windows and
+//! Ubuntu) share an address and port, so with one name they overwrote each
+//! other's cookie on the phone. The old shared name `slh_token` is still
+//! accepted and moved to the new name.
 //!
 //! The token is handed out only to the poller that knows the request's secret
 //! (returned to the phone with the request, never shown on the PC).
@@ -21,7 +27,8 @@ use steamlink_net::status::unix_now;
 use steamlink_net::store::to_hex;
 use tracing::{info, warn};
 
-pub const COOKIE: &str = "slh_token";
+/// The cookie name before every installation had its own (still accepted).
+pub const LEGACY_COOKIE: &str = "slh_token";
 /// A request not answered within this time is dropped.
 const REQUEST_TTL: Duration = Duration::from_secs(180);
 const MAX_PENDING: usize = 4;
@@ -79,11 +86,16 @@ pub enum Poll {
 
 #[derive(Default, Serialize, Deserialize)]
 struct File {
+    /// This installation's id in the cookie name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cookie_id: Option<String>,
     phones: Vec<Phone>,
 }
 
 pub struct Access {
     path: PathBuf,
+    cookie_name: String,
+    cookie_id: String,
     phones: Vec<Phone>,
     pending: Vec<Pending>,
 }
@@ -107,7 +119,18 @@ impl Access {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).map_err(|e| warn!("ignoring {}: {e}", path.display())).ok())
             .unwrap_or_default();
-        Self { path, phones: file.phones, pending: Vec::new() }
+        let fresh = file.cookie_id.as_deref().is_none_or(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let cookie_id = if fresh { hex_random(4) } else { file.cookie_id.unwrap_or_default() };
+        let a = Self { path, cookie_name: format!("slh_token_{cookie_id}"), cookie_id, phones: file.phones, pending: Vec::new() };
+        if fresh {
+            a.save();
+        }
+        a
+    }
+
+    /// The name of this installation's panel cookie.
+    pub fn cookie_name(&self) -> &str {
+        &self.cookie_name
     }
 
     fn save(&self) {
@@ -116,7 +139,7 @@ impl Access {
                 std::fs::create_dir_all(dir)?;
             }
             let tmp = self.path.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_vec_pretty(&File { phones: self.phones.clone() })?)?;
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&File { cookie_id: Some(self.cookie_id.clone()), phones: self.phones.clone() })?)?;
             std::fs::rename(&tmp, &self.path)
         };
         if let Err(e) = write() {
@@ -257,6 +280,11 @@ mod tests {
         assert!(!stored.contains(&token));
         let mut b = Access::load(dir.join("panel-access.json"));
         assert!(b.check(&token).is_some());
+        // The cookie name stays the same across starts.
+        assert_eq!(a.cookie_name(), b.cookie_name());
+        assert!(a.cookie_name().starts_with("slh_token_") && a.cookie_name().len() == 18);
+        let other = Access::load(dir.join("other").join("panel-access.json"));
+        assert_ne!(a.cookie_name(), other.cookie_name());
         let pid = b.phones()[0].id.clone();
         assert!(b.remove(&pid));
         assert!(b.check(&token).is_none());

@@ -16,7 +16,7 @@ mod pulse;
 #[cfg(lavc)]
 pub mod lavc;
 #[cfg(all(lavc, target_os = "linux"))]
-mod wayland;
+pub mod wayland;
 
 /// Folder under `third_party/` with the FFmpeg development build for this OS.
 pub const FFMPEG_DIR_NAME: &str = if cfg!(windows) { "ffmpeg-windows" } else { "ffmpeg-linux" };
@@ -88,6 +88,33 @@ impl Encoder {
     } else {
         &[Encoder::Nvenc, Encoder::Vaapi, Encoder::Qsv, Encoder::X264]
     };
+
+    /// Whether each of [`Encoder::AVAILABLE`] can work on this PC: `None` if it
+    /// can (or it was not checked: no in-process FFmpeg), else why not. The
+    /// encoders are tried once, on the first call; later calls are free.
+    pub fn support() -> &'static [(Encoder, Option<String>)] {
+        static SUPPORT: std::sync::OnceLock<Vec<(Encoder, Option<String>)>> = std::sync::OnceLock::new();
+        SUPPORT.get_or_init(|| {
+            Self::AVAILABLE
+                .iter()
+                .map(|&e| {
+                    #[cfg(lavc)]
+                    let why = lavc::probe(e).err().filter(|m| m != "FFmpeg not loaded");
+                    #[cfg(not(lavc))]
+                    let why = None;
+                    if let Some(w) = &why {
+                        tracing::info!(encoder = e.name(), "encoder not usable on this PC: {w}");
+                    }
+                    (e, why)
+                })
+                .collect()
+        })
+    }
+
+    /// Why this encoder cannot work on this PC, if it cannot.
+    pub fn unsupported_reason(self) -> Option<&'static str> {
+        Self::support().iter().find(|(e, _)| *e == self).and_then(|(_, w)| w.as_deref())
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -527,4 +554,23 @@ mod tests {
         assert_eq!(got, vec![au2.to_vec()]);
         assert!(!contains_idr(&got[0]));
     }
+}
+
+/// Is the screen captured through the Wayland portal (not x11grab)?
+#[cfg(target_os = "linux")]
+pub fn portal_capture() -> bool {
+    #[cfg(lavc)]
+    return wayland::wanted();
+    #[cfg(not(lavc))]
+    false
+}
+
+/// The newest screen picture for the phone's Screen view on Wayland:
+/// (width, height, BGRx), see `wayland::snapshot`.
+#[cfg(target_os = "linux")]
+pub fn portal_snapshot() -> Option<(u32, u32, Vec<u8>)> {
+    #[cfg(lavc)]
+    return wayland::snapshot();
+    #[cfg(not(lavc))]
+    None
 }
